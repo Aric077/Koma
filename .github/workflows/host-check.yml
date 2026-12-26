@@ -12,11 +12,19 @@ on:
 
 permissions:
   contents: write
+  actions: write  # cancel the remaining attempts
 
 jobs:
   host:
-    # Intel runners have no Metal device but are readily available.
-    runs-on: macos-15-intel
+    # Needs no Metal device, so Intel runners do. A queued job is dropped after 15 minutes
+    # when no runner is free: queue again up to six times, the first success cancels the rest.
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        attempt: [1, 2, 3, 4, 5, 6]
+        os: [macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -50,3 +58,8 @@ jobs:
           gh release view mac-golden >/dev/null 2>&1 || gh release create mac-golden --prerelease --target "$GITHUB_SHA" \
             --title "Mac reference data" --notes "Raw float output used to check the Windows port." || true
           gh release upload mac-golden mac-host-reference.tar.gz --clobber
+      - name: Cancel the remaining attempts
+        if: always()  # a real failure would only repeat itself
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID"
