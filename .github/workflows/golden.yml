@@ -1,0 +1,45 @@
+name: Mac reference data for the Windows port
+
+on:
+  push:
+    branches: [windows-port]
+    paths:
+      - "engine/**"
+      - "recipes/**"
+      - "windows/tests/**"
+      - ".github/workflows/golden.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: golden
+  cancel-in-progress: true
+
+jobs:
+  golden:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the original Metal engine and the case runner
+        run: |
+          sw_vers; system_profiler SPDisplaysDataType | head -20
+          make -C engine build/libchromafilm_metal.dylib
+          clang++ -std=c++20 -O2 -Iengine/include windows/tests/golden.cpp engine/build/libchromafilm_metal.dylib \
+            -Wl,-rpath,"$PWD/engine/build" -o golden
+      - name: Render every case
+        run: |
+          mkdir out
+          ./golden "$PWD/engine/shaders/chromafilm_kernels.metal" "$PWD/recipes/v1" windows/tests out 2>&1 | tee out/log.txt
+          exit "${PIPESTATUS[0]}"
+      - name: Publish as a release file
+        if: always() && hashFiles('out/index.txt') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf mac-golden.tar.gz -C out .
+          gh release view mac-golden >/dev/null 2>&1 || gh release create mac-golden --prerelease --target "$GITHUB_SHA" \
+            --title "Mac reference data" --notes "Raw float output of the original Metal engine, used to check the Windows port."
+          gh release upload mac-golden mac-golden.tar.gz --clobber

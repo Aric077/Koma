@@ -260,7 +260,8 @@ struct DisplayLut33 {
     ColorSpace inputSpace = ColorSpace::Rec2020;
     bool inputIsLinear = false;
     // Packed RGB float32, index = ((b * 33 + g) * 33 + r) * 3
-    std::array<float, kNumNodes * 3> data{};
+    // On the heap: 431 KB per LUT overflows the default 1 MB stack on Windows.
+    std::vector<float> data = std::vector<float>(kNumNodes * 3);
 };
 
 // Bakes a 33x33x33 float3 RGB Display 3D LUT mapping workingSpace -> monitor ICC RGB

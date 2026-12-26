@@ -1,0 +1,20 @@
+# Koma for Windows (work in progress)
+
+Port of the Koma v1.2.0 film engine from Metal to Direct3D 12. Original work by the Koma authors,
+Apache-2.0; see `LICENSE` and `NOTICE.md` in the repository root. Recipe data in `recipes/v1` is unchanged.
+
+| Path | Contents |
+|---|---|
+| `shadergen/msl_translate.py` | Turns the original `chromafilm_kernels.metal` into HLSL and into double precision C++. Formulas are never retyped. |
+| `engine/cf_engine.cpp` | Port of `engine/src/cf_metal_engine.mm`, same C ABI (`chromafilm_metal.h`) |
+| `engine/cf_recipe.cpp` | Port of `engine/src/cf_recipe.mm` without Apple frameworks |
+| `engine/gpu_d3d12.cpp`, `engine/gpu_cpu.cpp` | GPU backend and the CPU reference used for checking |
+| `tests/golden.cpp`, `tests/compare.py` | Same cases on macOS and Windows, compared numerically |
+
+Build with Git Bash, MSVC and the Windows SDK: `bash windows/build.sh`. The original engine renders the
+reference data on a GitHub macOS runner (`.github/workflows/golden.yml`).
+
+Not ported yet: colour grading, mist, histogram, tiled rendering of large images, RAW, user interface, MCP.
+
+Changes to upstream files: `platform/common/koma_color_space.hpp` (LUT storage moved to the heap) and
+`platform/windows/KomaWinDisplayCMS.hpp` (`NOMINMAX`), so the bundled colour test builds and passes on Windows.
