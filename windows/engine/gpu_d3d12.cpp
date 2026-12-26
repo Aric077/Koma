@@ -125,6 +125,70 @@ public:
 
     void dispatch(const char* kernel, const std::vector<Tex>& tex, const std::vector<Arg>& buf,
                   uint32_t w, uint32_t h) override {
+        bind(kernel, tex, buf);
+        list_->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        pixels_ += UINT64(w) * h;
+        if (pixels_ >= kPixelsPerSubmit) submit();
+    }
+
+    void histogram(const Tex& src, uint32_t* words) override {
+        constexpr UINT64 bytes = kHistogramWords * 4;
+        const std::vector<uint8_t> zero(bytes);
+        auto clear = std::static_pointer_cast<DxBuffer>(buffer(zero.data(), bytes));
+        auto bins = linear(D3D12_HEAP_TYPE_DEFAULT, bytes), result = linear(D3D12_HEAP_TYPE_READBACK, bytes);
+        auto state = [&](D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {bins.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+            list_->ResourceBarrier(1, &b);
+        };
+        // Buffers start in the common state and are promoted by their first use.
+        list_->CopyBufferRegion(bins.Get(), 0, clear->res.Get(), 0, bytes);
+        state(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const uint32_t size[4] = {src->width, src->height, 0, 0};
+        bind("k_histogram_256", {src}, {&size, &size});
+        list_->SetComputeRootUnorderedAccessView(1 + 2 * kBuf, bins->GetGPUVirtualAddress());
+        list_->Dispatch((src->width + 15) / 16, (src->height + 15) / 16, 1);
+        state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list_->CopyBufferRegion(result.Get(), 0, bins.Get(), 0, bytes);
+        finish();
+        void* p;
+        check(result->Map(0, nullptr, &p), "Map");
+        std::memcpy(words, p, bytes);
+        result->Unmap(0, nullptr);
+    }
+
+    void finish() override {
+        submit();
+        wait();
+        keep_tex_.clear();
+        keep_buf_.clear();
+        keep_res_.clear();
+        allocs_.clear();
+        page_ = 0;
+        page_used_ = 0;
+        heap_used_ = 0;
+    }
+
+    void readback(const Tex& t, float* out) override {
+        auto& d = static_cast<DxTexture&>(*t);
+        if (d.half) throw std::logic_error("readback of a half float texture");
+        const UINT64 pitch = (UINT64(d.width) * 16 + 255) & ~255ull;
+        auto res = linear(D3D12_HEAP_TYPE_READBACK, pitch * d.height);
+        need(t, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        flush_barriers();
+        D3D12_TEXTURE_COPY_LOCATION s{d.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, b = footprint(res.Get(), d, pitch);
+        list_->CopyTextureRegion(&b, 0, 0, 0, &s, nullptr);
+        finish();
+        uint8_t* p;
+        check(res->Map(0, nullptr, (void**)&p), "Map");
+        for (uint32_t y = 0; y < d.height; ++y) std::memcpy(out + size_t(y) * d.width * 4, p + y * pitch, size_t(d.width) * 16);
+        res->Unmap(0, nullptr);
+    }
+
+private:
+    struct Shader { ComPtr<ID3D12PipelineState> pso; uint32_t writes = 0; };
+
+    void bind(const char* kernel, const std::vector<Tex>& tex, const std::vector<Arg>& buf) {
         const Shader& sh = shader(kernel);
         if (heap_used_ + kTable > kHeap) finish();
         auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
@@ -166,41 +230,7 @@ public:
             list_->SetComputeRootShaderResourceView(1 + kBuf + i, va);
             ++i;
         }
-        list_->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-        pixels_ += UINT64(w) * h;
-        if (pixels_ >= kPixelsPerSubmit) submit();
     }
-
-    void finish() override {
-        submit();
-        wait();
-        keep_tex_.clear();
-        keep_buf_.clear();
-        keep_res_.clear();
-        allocs_.clear();
-        page_ = 0;
-        page_used_ = 0;
-        heap_used_ = 0;
-    }
-
-    void readback(const Tex& t, float* out) override {
-        auto& d = static_cast<DxTexture&>(*t);
-        if (d.half) throw std::logic_error("readback of a half float texture");
-        const UINT64 pitch = (UINT64(d.width) * 16 + 255) & ~255ull;
-        auto res = linear(D3D12_HEAP_TYPE_READBACK, pitch * d.height);
-        need(t, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        flush_barriers();
-        D3D12_TEXTURE_COPY_LOCATION s{d.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, b = footprint(res.Get(), d, pitch);
-        list_->CopyTextureRegion(&b, 0, 0, 0, &s, nullptr);
-        finish();
-        uint8_t* p;
-        check(res->Map(0, nullptr, (void**)&p), "Map");
-        for (uint32_t y = 0; y < d.height; ++y) std::memcpy(out + size_t(y) * d.width * 4, p + y * pitch, size_t(d.width) * 16);
-        res->Unmap(0, nullptr);
-    }
-
-private:
-    struct Shader { ComPtr<ID3D12PipelineState> pso; uint32_t writes = 0; };
 
     static D3D12_TEXTURE_COPY_LOCATION footprint(ID3D12Resource* r, const DxTexture& t, UINT64 pitch) {
         D3D12_TEXTURE_COPY_LOCATION l{r, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
@@ -210,10 +240,12 @@ private:
 
     ComPtr<ID3D12Resource> linear(D3D12_HEAP_TYPE type, UINT64 size) {
         D3D12_HEAP_PROPERTIES hp{type};
-        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            type == D3D12_HEAP_TYPE_DEFAULT ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
         ComPtr<ID3D12Resource> r;
         check(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, type == D3D12_HEAP_TYPE_UPLOAD
-            ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&r)), "Buffer allocation");
+            ? D3D12_RESOURCE_STATE_GENERIC_READ : type == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST
+            : D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)), "Buffer allocation");
         return r;
     }
 
@@ -310,7 +342,7 @@ private:
     void root_signature() {
         D3D12_DESCRIPTOR_RANGE r[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kSrv, 0, 0, 0},
                                       {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kUav, 0, 0, kSrv}};
-        D3D12_ROOT_PARAMETER p[1 + 2 * kBuf]{};
+        D3D12_ROOT_PARAMETER p[2 + 2 * kBuf]{};
         p[0].DescriptorTable = {2, r};
         for (UINT i = 0; i < kBuf; ++i) {
             p[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -318,6 +350,8 @@ private:
             p[1 + kBuf + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
             p[1 + kBuf + i].Descriptor = {8 + i, 0};
         }
+        p[1 + 2 * kBuf].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;  // histogram bins
+        p[1 + 2 * kBuf].Descriptor = {kUav, 0};
         D3D12_STATIC_SAMPLER_DESC s{D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
             D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP};
         s.MaxLOD = D3D12_FLOAT32_MAX;

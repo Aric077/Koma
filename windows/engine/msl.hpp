@@ -10,6 +10,7 @@
 namespace msl {
 using real = double;
 using uint = uint32_t;
+using uchar = uint8_t;
 constexpr double M_PI_F = 3.14159265358979323846f;
 
 template<class T> struct V2; template<class T> struct V3; template<class T> struct V4;
@@ -35,6 +36,11 @@ template<class T> struct V2; template<class T> struct V3; template<class T> stru
     friend V pow(const V& a, const V& b) { V r; for (int i = 0; i < N; ++i) r[i] = std::pow(a[i], b[i]); return r; } \
     MSL_FN(V, N, abs, std::fabs(v)) MSL_FN(V, N, exp, std::exp(v)) MSL_FN(V, N, exp2, std::exp2(v)) \
     MSL_FN(V, N, log, std::log(v)) MSL_FN(V, N, log10, std::log10(v)) MSL_FN(V, N, floor, std::floor(v)) \
+    MSL_FN(V, N, sin, std::sin(v)) MSL_FN(V, N, cos, std::cos(v)) MSL_FN(V, N, fabs, std::fabs(v)) \
+    MSL_FN(V, N, fract, v - std::floor(v)) \
+    friend V saturate(const V& a) { return clamp(a, V(T(0)), V(T(1))); } \
+    friend T distance(const V& a, const V& b) { return length(a - b); } \
+    friend V smoothstep(const V& a, const V& b, const V& v) { V t = saturate((v - a) / (b - a)); return t * t * (V(T(3)) - t * V(T(2))); } \
     MSL_FN(V, N, sign, T(v > 0) - T(v < 0)) MSL_FN(V, N, sqrt, std::sqrt(v))
 #define MSL_BIN(V, N, op) \
     friend V operator op(const V& a, const V& b) { V r; for (int i = 0; i < N; ++i) r[i] = a[i] op b[i]; return r; } \
@@ -89,6 +95,9 @@ MSL_SCALAR(sin) MSL_SCALAR(cos) MSL_SCALAR(floor) MSL_SCALAR(round) MSL_SCALAR(f
 inline double abs(double v) { return std::fabs(v); }
 inline double pow(double a, double b) { return std::pow(a, b); }
 inline double atan2(double a, double b) { return std::atan2(a, b); }
+inline double fract(double v) { return v - std::floor(v); }
+inline double max3(double a, double b, double c) { return std::max(a, std::max(b, c)); }
+inline double min3(double a, double b, double c) { return std::min(a, std::min(b, c)); }
 inline double rsqrt(double v) { return 1.0 / std::sqrt(v); }
 inline double sign(double v) { return double(v > 0) - double(v < 0); }
 inline bool isfinite(double v) { return std::isfinite(v); }
@@ -105,6 +114,12 @@ inline double smoothstep(double a, double b, double v) {
     double t = clamp((v - a) / (b - a), 0, 1);
     return t * t * (3 - 2 * t);
 }
+
+using atomic_uint = uint;  // each thread group runs on one thread
+constexpr int memory_order_relaxed = 0;
+inline void atomic_store_explicit(uint* p, uint v, int) { *p = v; }
+inline uint atomic_load_explicit(const uint* p, int) { return *p; }
+inline void atomic_fetch_add_explicit(uint* p, uint v, int) { *p += v; }
 
 struct sampler { bool pixel; };
 

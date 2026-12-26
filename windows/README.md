@@ -14,7 +14,8 @@ Apache-2.0; see `LICENSE` and `NOTICE.md` in the repository root. Recipe data in
 Build with Git Bash, MSVC and the Windows SDK: `bash windows/build.sh`. The original engine renders the
 reference data on a GitHub macOS runner (`.github/workflows/golden.yml`).
 
-Not ported yet: colour grading, mist, histogram, tiled rendering of large images, RAW, user interface, MCP.
+Ported: the whole engine, including grading, masks, mist, histograms, soft proofing, tiled 8/16-bit export and
+render versions 1 to 8. Not ported yet: image file and RAW reading, writing image files, user interface, MCP.
 
 Changes to upstream files: `platform/common/koma_color_space.hpp` (LUT storage moved to the heap) and
 `platform/windows/KomaWinDisplayCMS.hpp` (`NOMINMAX`), so the bundled colour test builds and passes on Windows.

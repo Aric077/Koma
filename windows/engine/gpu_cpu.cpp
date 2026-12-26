@@ -66,8 +66,8 @@ struct Args {
     template<class T> T value(int i) { Reader r = buf.at(i); T v{}; load(v, r); return v; }
     template<class T> std::vector<T> array(int i) {
         Reader r = buf.at(i);
-        std::vector<T> v(r.n / (std::is_same_v<T, real4> ? 16 : 4));
-        for (T& e : v) r.get(e);
+        std::vector<T> v;
+        while (r.o < r.n) { v.emplace_back(); load(v.back(), r); }
         return v;
     }
     template<class F> void each(F f) {
@@ -130,6 +130,10 @@ public:
         a.w = w;
         a.h = h;
         kernel_table.at(k.substr(0, dot))(a);
+    }
+    void histogram(const Tex& src, uint32_t* words) override {
+        std::fill_n(words, kHistogramWords, 0u);
+        histogram_256(static_cast<Tex2&>(*src).t, words);
     }
     void finish() override {}
     void readback(const Tex& t, float* d) override {

@@ -12,10 +12,8 @@ import re
 import sys
 from pathlib import Path
 
-# Ported in a later phase: grading, mist and histogram.
-SKIP_BLOCKS = [("struct PostGradingParams", "static inline float srgb_decode_1"),
-               ("static inline float3 rgb_to_hsl_cf", "struct OutputTransformParams")]
-SCALAR = {"float", "uint", "int"}
+# The histogram uses threadgroup atomics and gets its own emitters.
+HISTOGRAM = "k_histogram_256"
 
 
 def balanced(s, i, o="(", c=")"):
@@ -65,18 +63,16 @@ class Kernel:
                 t = re.match(r"texture(2d|3d)<float, access::(\w+)>\s+(\w+)", decl)
                 self.tex.append((idx, t.group(1), t.group(2), t.group(3)))
             elif kind == "buffer":
-                b = re.match(r"(?:constant|device const)\s+(\w+)\s*([&*])\s*(\w+)", decl)
+                b = re.match(r"(?:constant|device const|device)\s+(\w+)\s*([&*])\s*(\w+)", decl)
                 self.buf.append((idx, b.group(1), b.group(2), b.group(3)))
-            elif kind != "thread_position_in_grid":
+            elif kind not in ("thread_position_in_grid", "thread_index_in_threadgroup"):
                 raise ValueError(kind)
 
 
 def parse(path):
     s = strip_comments(Path(path).read_text(encoding="utf-8"))
-    for a, b in SKIP_BLOCKS:
-        i, j = s.index(a), s.index(b)
-        assert i < j
-        s = s[:i] + s[j:]
+    s = s.replace("<float,access::", "<float, access::")
+    s = re.sub(r"typedef struct (\w+) (\{.*?\}) \1;", r"struct \1 \2;", s, flags=re.S)
     s = re.sub(r"#include.*|using namespace.*", "", s)
     consts = re.findall(r"constant bool (\w+) \[\[function_constant\((\d+)\)\]\];", s)
     s = re.sub(r"constant bool \w+ \[\[function_constant\(\d+\)\]\];", "", s)
@@ -123,13 +119,32 @@ def rewrite_calls(s):
         i = e
 
 
+def replace_once(s, a, b):
+    if s.count(a) > 1:
+        raise ValueError("ambiguous: " + a)
+    return s.replace(a, b)
+
+
 def hlsl(s):
+    # HLSL has no pointers: a byte mask inside the uint buffer becomes (buffer, first word).
+    s = replace_once(s, "selection_sample(device const uchar* data,", "selection_sample(StructuredBuffer<uint> grid, uint data,")
+    s = replace_once(s, "auto data=reinterpret_cast<device const uchar*>(grid+m.raster_offset);", "uint data=m.raster_offset;")
+    s = s.replace("selection_sample(data,", "selection_sample(grid,data,")
+    s = re.sub(r"\bdata\[([^\[\]]*)\]", r"byte_at(grid, data, \1)", s)
+    s = re.sub(r"\bdevice const (\w+)& ", r"\1 ", s)
+    s = re.sub(r"\bdevice const (\w+)\* ", r"StructuredBuffer<\1> ", s)
+    # Function arguments; global constants start a line.
+    s = re.sub(r"(?<=[(,\s])constant (\w+)\* ", r"StructuredBuffer<\1> ", s)
+    s = re.sub(r"(?<=[(,\s])constant (\w+)& ", r"\1 ", s)
+    # Scalar arrays take 16 bytes per element in a constant buffer, 4 in Metal.
+    for n, count in re.findall(r"^\s*float (\w+)\[(\d+)\];", s, flags=re.M):
+        s = replace_once(s, f"float {n}[{count}];", " ".join(f"float {n}_{i};" for i in range(int(count))))
+    s = re.sub(r"\bP\.(global_wheel)\[(\d)\]", r"P.\1_\2", s)
     s = re.sub(r"constexpr sampler \w+\([^;]*;", "", s)
     s = re.sub(r"\bconst float3 (\w+)\(([^;]*)\);", r"const float3 \1 = float3(\2);", s)
     s = s.replace("static inline ", "").replace("inline ", "")
     s = re.sub(r"^constant ", "static const ", s, flags=re.M)
     s = s.replace("constexpr ", "const ")
-    s = re.sub(r"device const float\* ", "StructuredBuffer<float> ", s)
     s = re.sub(r"texture2d<float, access::read> ", "Texture2D<float4> ", s)
     for w in ("out", "shared", "sample", "linear", "local", "half"):
         s = re.sub(rf"(?<![\w.]){w}\b(?!\()", w + "_v", s)
@@ -137,6 +152,7 @@ def hlsl(s):
     s = re.sub(r"\bmix\(", "lerp(", s)
     s = re.sub(r"\bfma\(", "mad(", s)
     s = re.sub(r"\bfabs\(", "abs(", s)
+    s = re.sub(r"\bfract\(", "frac(", s)
     s = re.sub(r"\bround\(", "msl_round(", s)
     s = re.sub(r"\bselect\(", "msl_select(", s)
     return s.replace("M_PI_F", "3.14159265358979323846f")
@@ -151,10 +167,27 @@ uint tex_width(RWTexture2D<float4> t) { uint w, h; t.GetDimensions(w, h); return
 uint tex_height(RWTexture2D<float4> t) { uint w, h; t.GetDimensions(w, h); return h; }
 // Metal rounds halves away from zero, HLSL to even.
 float msl_round(float x) { return sign(x) * floor(abs(x) + 0.5f); }
+uint byte_at(StructuredBuffer<uint> b, uint first, uint i) { return b[first + (i >> 2)] >> (8 * (i & 3)) & 255; }
+float max3(float a, float b, float c) { return max(a, max(b, c)); }
+float min3(float a, float b, float c) { return min(a, min(b, c)); }
 float3 msl_select(float3 a, float3 b, bool3 c) {
     return float3(c.x ? b.x : a.x, c.y ? b.y : a.y, c.z ? b.z : a.z);
 }
 """
+
+
+def hlsl_histogram(k):
+    shared = "".join(f"groupshared uint {n}[{c}];\n" for n, c in re.findall(r"threadgroup atomic_uint (\w+)\[(\d+)\];", k.body))
+    b = re.sub(r"threadgroup atomic_uint \w+\[\d+\];", "", k.body)
+    order = r", memory_order_relaxed\)"
+    b = re.sub(r"atomic_store_explicit\(&(\w+\[\w+\]), (\w+)" + order, r"\1 = \2", b)
+    b = re.sub(r"atomic_load_explicit\(&(\w+\[\w+\])" + order, r"\1", b)
+    b = re.sub(r"atomic_fetch_add_explicit\(&(\w+\[[^\]]+\]), (\w+)" + order, r"InterlockedAdd(\1, \2)", b)
+    b = b.replace("threadgroup_barrier(mem_flags::mem_threadgroup)", "GroupMemoryBarrierWithGroupSync()")
+    return ('#include "kernels_common.hlsli"\n' + shared + "Texture2D<float4> src_srgb : register(t0);\n"
+            "RWStructuredBuffer<uint> out_bins : register(u8);\nConstantBuffer<HistogramParams> P : register(b1);\n"
+            "[numthreads(16, 16, 1)]\nvoid main(uint3 gid3 : SV_DispatchThreadID, uint tid : SV_GroupIndex) {\n"
+            f"    uint2 gid = gid3.xy;\n{hlsl(b)}\n}}\n")
 
 
 def emit_hlsl(common, kernels, consts, out):
@@ -164,6 +197,9 @@ def emit_hlsl(common, kernels, consts, out):
     masks = [f"{k.name} {sum(1 << t[0] for t in k.tex if t[2] == 'write')}\n" for k in kernels]
     (out / "writes.txt").write_text("".join(masks), encoding="utf-8")
     for k in kernels:
+        if k.name == HISTOGRAM:
+            (out / f"{k.name}.hlsl").write_text(hlsl_histogram(k), encoding="utf-8")
+            continue
         s = '#include "kernels_common.hlsli"\n'
         for i, dim, acc, name in k.tex:
             if acc == "write":
@@ -185,6 +221,8 @@ def emit_hlsl(common, kernels, consts, out):
 
 def cpp(s):
     s = re.sub(r"\b(\w+)\.yz = ([^;]*);", r"\1.set_yz(\2);", s)
+    s = re.sub(r"\b(\w+)\.yz \*= ([^;]*);", r"\1.set_yz(\1.yz * (\2));", s)
+    s = s.replace("reinterpret_cast<device const ", "reinterpret_cast<const ")
     s = re.sub(r"constexpr sampler (\w+)\(([^;]*)\);",
                lambda m: f"const sampler {m[1]}{{{'true' if 'pixel' in m[2] else 'false'}}};", s)
     s = s.replace("constexpr ", "const ").replace("device const ", "const ")
@@ -192,6 +230,19 @@ def cpp(s):
     s = re.sub(r"texture2d<float, access::read> ", "const texture2d& ", s)
     s = re.sub(r"\.(xyz|rgb|yz|xy|xxx|yyy|zzz)\b(?!\()", r".\1()", s)
     return re.sub(r"\bfloat([234]?)\b", r"real\1", s)
+
+
+def cpp_histogram(k):
+    """The code between two barriers runs for a whole thread group before the next part."""
+    names = re.findall(r"threadgroup atomic_uint (\w+\[\d+\]);", k.body)
+    b = re.sub(r"threadgroup atomic_uint \w+\[\d+\];", "", k.body[1:-1])
+    parts = b.split("threadgroup_barrier(mem_flags::mem_threadgroup);")
+    s = "static void histogram_256(const texture2d& src_srgb, uint* out_bins) {\n"
+    s += "    HistogramParams P{src_srgb.w, src_srgb.h};\n" + "".join(f"    static uint {n};\n" for n in names)
+    s += "    for (uint gy = 0; gy < P.height; gy += 16) for (uint gx = 0; gx < P.width; gx += 16) {\n"
+    for p in parts:
+        s += f"        for (uint tid = 0; tid < 256; ++tid) {{ uint2 gid(gx + tid % 16, gy + tid / 16);\n{cpp(p)}\n        }}\n"
+    return s + "    }\n}\n"
 
 
 def emit_cpp(common, kernels, consts, out):
@@ -207,6 +258,9 @@ def emit_cpp(common, kernels, consts, out):
         s += "}\n"
     table = ""
     for k in kernels:
+        if k.name == HISTOGRAM:
+            s += cpp_histogram(k)
+            continue
         params = [f"const texture{d}& {n}" for _, d, _, n in k.tex]
         call = [f"a.t{d}({i})" for i, d, _, _ in k.tex]
         setup = ""

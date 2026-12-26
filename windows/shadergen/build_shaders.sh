@@ -7,6 +7,7 @@ pids=()
 for f in k_*.hlsl; do n=${f%.hlsl}; one "$n" "$n" "" & pids+=($!); done
 one k_grain_sublayer_accum k_grain_sublayer_accum.night "-D night_grain=true" & pids+=($!)
 one k_grain_sublayer_accum k_grain_sublayer_accum.density "-D density_grain=true" & pids+=($!)
+for k in k_original k_post_grading; do one $k $k.wide "-D wide_gamut=true" & pids+=($!); done
 one k_output_scanner_81 k_output_scanner_81.wide "-D wide_gamut=true" & pids+=($!)
 one k_output_paper_wc_81 k_output_paper_wc_81.wide "-D wide_gamut=true" & pids+=($!)
 one k_output_paper_wc_81 k_output_paper_wc_81.endura "-D use_endura=true" & pids+=($!)

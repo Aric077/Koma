@@ -36,6 +36,10 @@ public:
     // `kernel` names the shader file: base name plus optional variant suffixes.
     virtual void dispatch(const char* kernel, const std::vector<Tex>& textures,
                           const std::vector<Arg>& buffers, uint32_t w, uint32_t h) = 0;
+    // k_histogram_256: 256 bins each for R, G, B and luma, then shadow and highlight clip counts.
+    // Submits like finish().
+    static constexpr uint32_t kHistogramWords = 1026;
+    virtual void histogram(const Tex& src, uint32_t* words) = 0;
     // Submit everything recorded and wait. Throws on device failure.
     virtual void finish() = 0;
     virtual void readback(const Tex& t, float* rgba) = 0;

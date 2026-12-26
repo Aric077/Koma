@@ -117,12 +117,14 @@ static Gpu& gpu() {
     NSString* kernel;
     std::map<NSUInteger, Tex> tex;
     std::map<NSUInteger, std::vector<uint8_t>> buf;
+    KFBuffer* bins;  // buffer 0, the only one a kernel writes
 }
 - (void)setComputePipelineState:(KFPipeline*)p { kernel = p.name; }
 - (void)setTexture:(KFTexture*)t atIndex:(NSUInteger)i { tex[i] = t->tex; }
 - (void)setBuffer:(KFBuffer*)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
     if (o) unsupported("buffer offset");
     buf[i] = b->data;
+    if (i == 0) bins = b;
 }
 - (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i {
     buf[i].assign((const uint8_t*)p, (const uint8_t*)p + n);
@@ -143,6 +145,16 @@ static Gpu& gpu() {
     } catch (const std::exception& e) {
         unsupported(kernel.UTF8String);
     }
+}
+- (void)dispatchThreadgroups:(MTLSize)s threadsPerThreadgroup:(MTLSize)g {
+    if (![kernel isEqualToString:@"k_histogram_256"] || g.width != 16 || g.height != 16) unsupported("dispatchThreadgroups");
+    const Tex& src = tex.at(0);
+    uint32_t size[2];
+    memcpy(size, buf.at(1).data(), sizeof size);
+    if (size[0] != src->width || size[1] != src->height || s.width != (src->width + 15) / 16 || s.height != (src->height + 15) / 16 ||
+        bins->data.size() != Gpu::kHistogramWords * 4) unsupported("histogram arguments");
+    for (uint8_t v : bins->data) if (v) unsupported("histogram bins that were not cleared");
+    gpu().histogram(src, (uint32_t*)bins->data.data());
 }
 - (void)endEncoding {}
 // Blit encoder

@@ -30,7 +30,7 @@ jobs:
         attempt: [1, 2, 3, 4]
         os: [macos-26, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Build the original Metal engine and the case runner

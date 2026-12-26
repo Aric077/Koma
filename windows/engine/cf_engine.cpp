@@ -113,6 +113,51 @@ struct PaperWC81Params {
     simd_float4 paper_x_mid, grade_mask;
 };
 
+struct PostGradingParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t tile_x0;
+    uint32_t tile_y0;
+    uint32_t full_width;
+    uint32_t full_height;
+    uint32_t curve_enabled;
+    uint32_t perceptual;
+    float temp;
+    float tint;
+    float exposure_ev;
+    float contrast;
+    float highlights;
+    float shadows;
+    float whites;
+    float blacks;
+    float vibrance;
+    float saturation;
+    float vignette_amount;
+    float vignette_feather;
+    simd_float4 wheel_shadows;
+    simd_float4 wheel_midtones;
+    simd_float4 wheel_highlights;
+    simd_float4 hsl_hue_0;
+    simd_float4 hsl_hue_1;
+    simd_float4 hsl_sat_0;
+    simd_float4 hsl_sat_1;
+    simd_float4 hsl_lum_0;
+    simd_float4 hsl_lum_1;
+    CFGradeTools tools;
+    uint32_t mask_count;
+};
+
+struct MistParams {
+    uint32_t width;
+    uint32_t height;
+    float amount;
+    float threshold;
+    float warmth;
+    uint32_t is_wide;
+    float _pad0;
+    float _pad1;
+};
+
 struct OutputTransformParams {
     uint32_t width;
     uint32_t height;
@@ -165,11 +210,11 @@ struct CFMetalEngine {
         cached_h = h;
         for (Tex* t : {&tex_in_rgb, &tex_exp_a, &tex_exp_b, &tex_tmp_a, &tex_tmp_b, &tex_tmp_c, &tex_lam,
                        &tex_u_a, &tex_u_b, &tex_ic_a, &tex_ic_b, &tex_density_cache, &tex_out_srgb,
-                       &tex_out_lin, &tex_out_display})
+                       &tex_out_lin, &tex_graded_srgb, &tex_out_display})
             t->reset();  // free the old set first
         for (Tex* t : {&tex_in_rgb, &tex_exp_a, &tex_exp_b, &tex_tmp_a, &tex_tmp_b, &tex_tmp_c, &tex_lam,
                        &tex_u_a, &tex_u_b, &tex_ic_a, &tex_ic_b, &tex_density_cache, &tex_out_srgb,
-                       &tex_out_lin, &tex_out_display})
+                       &tex_out_lin, &tex_graded_srgb, &tex_out_display})
             *t = gpu->texture(w, h);
         return true;
     }
@@ -269,6 +314,15 @@ struct CFMetalEngine {
     }
 };
 
+template<class T>
+static void pack_row(T* dst,const float* src,uint32_t count) {
+    constexpr int limit = sizeof(T)==2 ? 65535 : 255;
+    for (uint32_t i=0;i<count;++i) {
+        for (int c=0;c<3;++c) dst[4*i+c]=T(std::lround(std::clamp(src[4*i+c],0.f,1.f)*limit));
+        dst[4*i+3]=limit;
+    }
+}
+
 static void set_err(char* buf, size_t cap, const std::string& msg) {
     if (buf && cap > 0) std::snprintf(buf, cap, "%s", msg.c_str());
 }
@@ -332,6 +386,10 @@ void cf_engine_set_source(CFEngineRef eng, int version, float jpeg_strength) {
 
 void cf_engine_set_render_version(CFEngineRef eng, int version) {
     cf_engine_set_source(eng, version, 0.0f);
+}
+
+void cf_engine_set_legacy_paper_grade(CFEngineRef eng, int enabled) {
+    cf_engine_set_render_version(eng, enabled ? 1 : 2);
 }
 
 float cf_measure_jpeg_strength(const char* path, const float* rgba, uint32_t w, uint32_t h) {
@@ -1318,6 +1376,185 @@ int cf_engine_read_cached_density(CFEngineRef eng, float* out_density_rgba) {
     }
 }
 
+void cf_grading_init_default(CFGradingOptions* opt) {
+    if (!opt) return;
+    std::memset(opt, 0, sizeof(CFGradingOptions));
+    opt->enabled = 0;
+    opt->curve_enabled = 0;
+    opt->vignette_feather = 0.55f;
+    for (int i = 0; i < 256; ++i) {
+        float v = static_cast<float>(i) / 255.0f;
+        opt->curve_luma[i] = v;
+        opt->curve_r[i] = v;
+        opt->curve_g[i] = v;
+        opt->curve_b[i] = v;
+        opt->light_lut[i] = v;
+    }
+}
+
+static void run_histogram(CFMetalEngine* eng, const Tex& src, uint32_t w, uint32_t h, CFHistogramData* out_hist) {
+    uint32_t raw[Gpu::kHistogramWords];
+    eng->gpu->histogram(src, raw);
+    std::memcpy(out_hist->r,    raw + 0,   256 * sizeof(uint32_t));
+    std::memcpy(out_hist->g,    raw + 256, 256 * sizeof(uint32_t));
+    std::memcpy(out_hist->b,    raw + 512, 256 * sizeof(uint32_t));
+    std::memcpy(out_hist->luma, raw + 768, 256 * sizeof(uint32_t));
+    uint32_t total = w * h;
+    out_hist->total_pixels = total;
+    out_hist->shadow_clip_pct = total > 0 ? (100.0f * static_cast<float>(raw[1024]) / static_cast<float>(total)) : 0.0f;
+    out_hist->highlight_clip_pct = total > 0 ? (100.0f * static_cast<float>(raw[1025]) / static_cast<float>(total)) : 0.0f;
+}
+
+static int apply_grading(
+    CFEngineRef eng,
+    const CFGradingOptions* opt_in,
+    float* out_srgb_rgba,
+    CFHistogramData* out_hist,
+    double* out_gpu_ms
+) {
+    {
+        if (!eng || !eng->tex_out_srgb || !eng->tex_graded_srgb) return -1;
+        uint32_t w = eng->cached_w;
+        uint32_t h = eng->cached_h;
+        CFGradingOptions opt{};
+        if (opt_in) {
+            opt = *opt_in;
+        } else {
+            cf_grading_init_default(&opt);
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        Tex final_tex = eng->tex_out_srgb;
+
+        if (opt.enabled) {
+            const bool is_wide = eng->cached_out_is_wide;
+            PostGradingParams gp{};
+            gp.width = w;
+            gp.height = h;
+            gp.tile_x0 = opt.tile_x0;
+            gp.tile_y0 = opt.tile_y0;
+            gp.full_width = opt.full_width > 0 ? opt.full_width : w;
+            gp.full_height = opt.full_height > 0 ? opt.full_height : h;
+            gp.curve_enabled = opt.curve_enabled ? 1u : 0u;
+            gp.perceptual = (eng->render_version >= 6 ? 1u : 0u) | (is_wide ? 2u : 0u);
+            gp.tools = opt.tools;
+            gp.temp = opt.temp;
+            gp.tint = opt.tint;
+            gp.exposure_ev = opt.exposure_ev;
+            gp.contrast = opt.contrast;
+            gp.highlights = opt.highlights;
+            gp.shadows = opt.shadows;
+            gp.whites = opt.whites;
+            gp.blacks = opt.blacks;
+            gp.vibrance = opt.vibrance;
+            gp.saturation = opt.saturation;
+            gp.vignette_amount = opt.vignette_amount;
+            gp.vignette_feather = (opt.vignette_feather > 0.01f) ? opt.vignette_feather : 0.55f;
+            gp.wheel_shadows = simd_make_float4(opt.wheel_shadows[0], opt.wheel_shadows[1], opt.wheel_shadows[2], 0.0f);
+            gp.wheel_midtones = simd_make_float4(opt.wheel_midtones[0], opt.wheel_midtones[1], opt.wheel_midtones[2], 0.0f);
+            gp.wheel_highlights = simd_make_float4(opt.wheel_highlights[0], opt.wheel_highlights[1], opt.wheel_highlights[2], 0.0f);
+            gp.hsl_hue_0 = simd_make_float4(opt.hsl_hue[0], opt.hsl_hue[1], opt.hsl_hue[2], opt.hsl_hue[3]);
+            gp.hsl_hue_1 = simd_make_float4(opt.hsl_hue[4], opt.hsl_hue[5], opt.hsl_hue[6], opt.hsl_hue[7]);
+            gp.hsl_sat_0 = simd_make_float4(opt.hsl_sat[0], opt.hsl_sat[1], opt.hsl_sat[2], opt.hsl_sat[3]);
+            gp.hsl_sat_1 = simd_make_float4(opt.hsl_sat[4], opt.hsl_sat[5], opt.hsl_sat[6], opt.hsl_sat[7]);
+            gp.hsl_lum_0 = simd_make_float4(opt.hsl_lum[0], opt.hsl_lum[1], opt.hsl_lum[2], opt.hsl_lum[3]);
+            gp.hsl_lum_1 = simd_make_float4(opt.hsl_lum[4], opt.hsl_lum[5], opt.hsl_lum[6], opt.hsl_lum[7]);
+
+            std::vector<float> luts(1280);
+            std::memcpy(luts.data() + 0,   opt.curve_luma, 256 * sizeof(float));
+            std::memcpy(luts.data() + 256, opt.curve_r,    256 * sizeof(float));
+            std::memcpy(luts.data() + 512, opt.curve_g,    256 * sizeof(float));
+            std::memcpy(luts.data() + 768, opt.curve_b,    256 * sizeof(float));
+            std::memcpy(luts.data() + 1024, opt.light_lut, 256 * sizeof(float));
+            Buf lut_buf = eng->gpu->buffer(luts.data(), luts.size() * sizeof(float));
+            // Unused slots still need a valid buffer.
+            Buf layers = lut_buf, segments = lut_buf, grid = lut_buf;
+            auto masks = opt.masks;
+            gp.mask_count = masks ? masks->count : 0;
+            if (gp.mask_count) {
+                layers = eng->gpu->buffer(masks->layers, gp.mask_count * sizeof(CFMask));
+                if (masks->segment_count) segments = eng->gpu->buffer(masks->segments, masks->segment_count * sizeof(CFSegment));
+                if (masks->grid_count) grid = eng->gpu->buffer(masks->grid, masks->grid_count * sizeof(uint32_t));
+            }
+            eng->gpu->dispatch(is_wide ? "k_post_grading.wide" : "k_post_grading",
+                               {eng->tex_out_srgb, eng->tex_graded_srgb},
+                               {&gp, lut_buf, layers, segments, grid}, w, h);
+
+            // Optional Stage C2: Optical Black Pro-Mist / Bloom highlight diffusion
+            if (opt.tools.mist_amount > 1e-4f && opt.tools.diagnostic == 0.0f) {
+                MistParams mp{};
+                mp.width = w;
+                mp.height = h;
+                mp.amount = std::clamp(opt.tools.mist_amount, 0.0f, 1.0f);
+                mp.threshold = std::clamp(opt.tools.mist_threshold, 0.0f, 1.0f);
+                mp.warmth = std::clamp(opt.tools.mist_warmth, -1.0f, 1.0f);
+                mp.is_wide = is_wide ? 1u : 0u;
+
+                eng->gpu->dispatch("k_mist_extract", {eng->tex_graded_srgb, eng->tex_tmp_a}, {&mp}, w, h);
+
+                const double long_edge = static_cast<double>(std::max(gp.full_width, gp.full_height));
+                const float r_norm = std::clamp(opt.tools.mist_radius, 0.0f, 1.0f);
+                double sigma_px = long_edge * (0.0055 + 0.0165 * r_norm);
+                if (w < gp.full_width || h < gp.full_height) {
+                    sigma_px = std::min(sigma_px, 48.0);
+                }
+                eng->encode_separable_blur(eng->tex_tmp_a, eng->tex_tmp_b, eng->tex_tmp_c, sigma_px);
+
+                eng->gpu->dispatch("k_mist_composite", {eng->tex_graded_srgb, eng->tex_tmp_b, eng->tex_tmp_c}, {&mp}, w, h);
+                eng->gpu->copy(eng->tex_tmp_c, eng->tex_graded_srgb);
+            }
+
+            final_tex = eng->tex_graded_srgb;
+            eng->cached_graded_is_wide = is_wide;
+            eng->has_graded = true;
+        } else {
+            eng->has_graded = false;
+        }
+
+        if (out_hist) run_histogram(eng, final_tex, w, h, out_hist);
+        else eng->gpu->finish();
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (out_gpu_ms) *out_gpu_ms = ms;
+
+        if (out_srgb_rgba) eng->gpu->readback(final_tex, out_srgb_rgba);
+        return 0;
+    }
+}
+
+int cf_engine_apply_grading(CFEngineRef eng, const CFGradingOptions* opt, float* out_rgba, CFHistogramData* out_hist, double* ms) {
+    return guarded([&] { return apply_grading(eng, opt, out_rgba, out_hist, ms); });
+}
+
+int cf_engine_compute_histogram(CFEngineRef eng, int use_graded, CFHistogramData* out_hist, double* out_gpu_ms) {
+    if (!eng || !out_hist || !eng->tex_out_srgb) return -1;
+    return guarded([&] {
+        auto t0 = std::chrono::steady_clock::now();
+        run_histogram(eng, use_graded && eng->tex_graded_srgb ? eng->tex_graded_srgb : eng->tex_out_srgb,
+                      eng->cached_w, eng->cached_h, out_hist);
+        if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return 0;
+    });
+}
+
+// The original photo as grading input, without any film recipe.
+int cf_engine_prepare_original(CFEngineRef eng, const float* rgba, uint32_t width, uint32_t height,
+                               int raw, float base_ev, double* out_ms) {
+    if (!eng || !rgba || !width || !height) return -1;
+    return guarded([&] {
+        if (!eng->ensure_textures(width, height)) return -2;
+        const bool is_wide = eng->render_version >= 8;
+        auto start = std::chrono::steady_clock::now();
+        float gain = raw ? std::exp2(std::clamp(base_ev*.65f, 0.f, 1.6f)) : 0.f;
+        eng->gpu->upload(eng->tex_in_rgb, rgba, width);
+        eng->gpu->dispatch(is_wide ? "k_original.wide" : "k_original", {eng->tex_in_rgb, eng->tex_out_srgb}, {&gain}, width, height);
+        eng->gpu->finish();
+        eng->cached_out_is_wide = is_wide;
+        eng->has_graded = false;
+        if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return 0;
+    });
+}
+
 static int run_output_transform(
     CFEngineRef eng,
     int use_graded,
@@ -1351,7 +1588,8 @@ static int run_output_transform(
 
     eng->gpu->dispatch("k_output_transform", {src_tex, dst_tex},
                           {&otp}, w, h);
-    eng->gpu->finish();
+    if (out_hist) run_histogram(eng, dst_tex, w, h, out_hist);
+    else eng->gpu->finish();
     if (out_gpu_ms) {
         *out_gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -1428,12 +1666,184 @@ int cf_engine_output_darkroom(CFEngineRef eng, const CFDarkroomOptions* opt, flo
     return guarded([&] { return output_darkroom(eng, opt, srgb, lin, ms); });
 }
 
-int cf_engine_output_transform(CFEngineRef eng, int use_graded, CFColorSpace target, CFSoftProofMode proof,
-                               float* out_rgba, double* ms) {
-    if (!eng || !out_rgba) return -1;
+int cf_engine_output_transform_hist(CFEngineRef eng, int use_graded, CFColorSpace target, CFSoftProofMode proof,
+                                    float* out_rgba, CFHistogramData* out_hist, double* ms) {
+    if (!eng || !eng->tex_out_srgb) return -1;
     return guarded([&] {
-        int rc = run_output_transform(eng, use_graded, target, proof, eng->tex_out_display, nullptr, ms);
-        if (rc == 0) eng->gpu->readback(eng->tex_out_display, out_rgba);
+        int rc = run_output_transform(eng, use_graded, target, proof, eng->tex_out_display, out_hist, ms);
+        if (rc == 0 && out_rgba) eng->gpu->readback(eng->tex_out_display, out_rgba);
         return rc;
     });
+}
+
+int cf_engine_output_transform(CFEngineRef eng, int use_graded, CFColorSpace target, CFSoftProofMode proof,
+                               float* out_rgba, double* ms) {
+    return cf_engine_output_transform_hist(eng, use_graded, target, proof, out_rgba, nullptr, ms);
+}
+
+enum class TileSource { Film, OriginalRGB, OriginalRAW };
+
+static int render_tiles(
+    CFEngineRef eng,
+    const float* rgba_linear,
+    uint32_t width,
+    uint32_t height,
+    uint32_t tile_size,
+    const CFDevelopOptions* dev_opt_in,
+    const CFDarkroomOptions* dark_opt_in,
+    const CFGradingOptions* grade_opt_in,
+    void* output, int bits,
+    double* out_total_ms, TileSource source=TileSource::Film,
+    CFColorSpace target_space=CF_COLOR_SPACE_SRGB
+) {
+    {
+        const bool film=source==TileSource::Film;
+        if (!eng || (film && !eng->recipe_loaded) || !rgba_linear || !output || !width || !height) return -1;
+        const bool grade = grade_opt_in && grade_opt_in->enabled;
+        const bool need_transform = (eng->render_version >= 8) || (target_space != CF_COLOR_SPACE_SRGB);
+        if (tile_size < 256) tile_size = 1536;
+        uint32_t halo = (grade && grade_opt_in->tools.mist_amount > 1e-4f) ? 160 : 96;
+
+        auto t0 = std::chrono::steady_clock::now();
+        CFDevelopOptions base_dev = dev_opt_in ? *dev_opt_in : CFDevelopOptions{};
+        if (base_dev.format_width_mm <= 0.0f) base_dev.format_width_mm = 36.0f;
+        if (base_dev.crop_fraction <= 0.0f) base_dev.crop_fraction = 1.0f;
+        base_dev.full_width = width;
+        base_dev.full_height = height;
+        ScatterField field;
+        if (film && eng->render_version >= 6) {
+            double pitch = double(base_dev.format_width_mm) * base_dev.crop_fraction * 1000.0 / std::max(width, height);
+            if (!prepare_field(eng, rgba_linear, width, height, base_dev, pitch, field)) return -4;
+        }
+
+        uint32_t max_tw = std::min(width, tile_size + 2 * halo);
+        uint32_t max_th = std::min(height, tile_size + 2 * halo);
+        std::vector<float> tile_in(static_cast<size_t>(max_tw) * max_th * 4);
+        std::vector<float> tile_out(static_cast<size_t>(max_tw) * max_th * 4);
+
+        for (uint32_t y0 = 0; y0 < height; y0 += tile_size) {
+            uint32_t y1 = std::min(y0 + tile_size, height);
+            uint32_t py0 = (y0 > halo) ? (y0 - halo) : 0;
+            uint32_t py1 = std::min(y1 + halo, height);
+            uint32_t th = py1 - py0;
+
+            for (uint32_t x0 = 0; x0 < width; x0 += tile_size) {
+                uint32_t x1 = std::min(x0 + tile_size, width);
+                uint32_t px0 = (x0 > halo) ? (x0 - halo) : 0;
+                uint32_t px1 = std::min(x1 + halo, width);
+                uint32_t tw = px1 - px0;
+
+                for (uint32_t r = 0; r < th; ++r) {
+                    const float* src_row = rgba_linear + (static_cast<size_t>(py0 + r) * width + px0) * 4;
+                    float* dst_row = tile_in.data() + static_cast<size_t>(r) * tw * 4;
+                    std::memcpy(dst_row, src_row, tw * 4 * sizeof(float));
+                }
+
+                CFDevelopOptions topt = base_dev;
+                topt.tile_x0 = px0;
+                topt.tile_y0 = py0;
+                CFGradingOptions gopt = grade ? *grade_opt_in : CFGradingOptions{};
+                gopt.tile_x0 = px0;
+                gopt.tile_y0 = py0;
+                gopt.full_width = width;
+                gopt.full_height = height;
+
+                if (film) {
+                    if (develop_region(field.light ? &field : nullptr, eng, tile_in.data(), tw, th, &topt, nullptr) != 0) return -2;
+                    if (cf_engine_output_darkroom(eng, dark_opt_in, (grade || need_transform) ? nullptr : tile_out.data(), nullptr, nullptr) != 0) return -3;
+                } else if (cf_engine_prepare_original(eng,tile_in.data(),tw,th,source==TileSource::OriginalRAW,
+                                                       topt.base_exposure_ev,nullptr)!=0) return -2;
+                if (need_transform) {
+                    if (grade && cf_engine_apply_grading(eng, &gopt, nullptr, nullptr, nullptr) != 0) return -4;
+                    if (cf_engine_output_transform(eng, grade ? 1 : 0, target_space, CF_SOFT_PROOF_NONE, tile_out.data(), nullptr) != 0) return -4;
+                } else if ((grade || !film) && cf_engine_apply_grading(eng, &gopt, tile_out.data(), nullptr, nullptr) != 0) {
+                    return -4;
+                }
+
+                uint32_t ix0 = x0 - px0;
+                uint32_t iy0 = y0 - py0;
+                uint32_t cw = x1 - x0;
+                uint32_t ch = y1 - y0;
+                for (uint32_t r = 0; r < ch; ++r) {
+                    const float* src_row = tile_out.data() + (static_cast<size_t>(iy0 + r) * tw + ix0) * 4;
+                    size_t offset = (size_t(y0 + r) * width + x0) * 4;
+                    if (bits==32) std::memcpy(static_cast<float*>(output)+offset,src_row,cw*4*sizeof(float));
+                    else if (bits==16) pack_row(static_cast<uint16_t*>(output)+offset,src_row,cw);
+                    else pack_row(static_cast<uint8_t*>(output)+offset,src_row,cw);
+                }
+            }
+        }
+
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (out_total_ms) *out_total_ms = ms;
+        return 0;
+    }
+}
+
+int cf_engine_render_tiled_graded(
+    CFEngineRef eng,
+    const float* rgba_linear,
+    uint32_t width,
+    uint32_t height,
+    uint32_t tile_size,
+    const CFDevelopOptions* dev_opt_in,
+    const CFDarkroomOptions* dark_opt_in,
+    const CFGradingOptions* grade_opt_in,
+    float* out_srgb_rgba,
+    double* out_total_ms
+) {
+    return guarded([&] { return render_tiles(eng,rgba_linear,width,height,tile_size,dev_opt_in,dark_opt_in,grade_opt_in,out_srgb_rgba,32,out_total_ms); });
+}
+
+int cf_engine_render_tiled(
+    CFEngineRef eng,
+    const float* rgba_linear,
+    uint32_t width,
+    uint32_t height,
+    uint32_t tile_size,
+    const CFDevelopOptions* dev_opt_in,
+    const CFDarkroomOptions* dark_opt_in,
+    float* out_srgb_rgba,
+    double* out_total_ms
+) {
+    return guarded([&] { return render_tiles(eng,rgba_linear,width,height,tile_size,dev_opt_in,dark_opt_in,nullptr,out_srgb_rgba,32,out_total_ms); });
+}
+
+static int render_packed(TileSource source, CFEngineRef eng, const float* rgba, uint32_t width, uint32_t height,
+    uint32_t tile_size, const CFDevelopOptions* dev, const CFDarkroomOptions* dark,
+    const CFGradingOptions* grade, CFColorSpace target_space, void* output, int bits, size_t capacity) {
+    if ((bits!=8 && bits!=16) || size_t(width)*height > 150000000 || tile_size>4096 ||
+        size_t(width)*height > capacity/(bits/2)) return -1;
+    if (static_cast<int>(target_space) < CF_COLOR_SPACE_SRGB ||
+        static_cast<int>(target_space) > CF_COLOR_SPACE_EXTENDED_LINEAR_P3) return -1;
+    return guarded([&] { return render_tiles(eng,rgba,width,height,tile_size,dev,dark,grade,output,bits,nullptr,source,target_space); });
+}
+
+int cf_engine_render_packed(CFEngineRef eng, const float* rgba, uint32_t width, uint32_t height,
+    uint32_t tile_size, const CFDevelopOptions* dev, const CFDarkroomOptions* dark,
+    const CFGradingOptions* grade, void* output, int bits, size_t capacity) {
+    return render_packed(TileSource::Film,eng,rgba,width,height,tile_size,dev,dark,grade,CF_COLOR_SPACE_SRGB,output,bits,capacity);
+}
+
+int cf_engine_render_packed_ex(CFEngineRef eng, const float* rgba, uint32_t width, uint32_t height,
+    uint32_t tile_size, const CFDevelopOptions* dev, const CFDarkroomOptions* dark,
+    const CFGradingOptions* grade, CFColorSpace target_space, void* output, int bits, size_t capacity) {
+    return render_packed(TileSource::Film,eng,rgba,width,height,tile_size,dev,dark,grade,target_space,output,bits,capacity);
+}
+
+int cf_engine_render_original_packed(CFEngineRef eng, const float* rgba, uint32_t width, uint32_t height,
+    uint32_t tile_size, int raw, float base_ev, const CFGradingOptions* grade, void* output, int bits, size_t capacity) {
+    CFDevelopOptions dev{};
+    dev.base_exposure_ev=base_ev;
+    return render_packed(raw?TileSource::OriginalRAW:TileSource::OriginalRGB,eng,rgba,width,height,
+                         tile_size,&dev,nullptr,grade,CF_COLOR_SPACE_SRGB,output,bits,capacity);
+}
+
+int cf_engine_render_original_packed_ex(CFEngineRef eng, const float* rgba, uint32_t width, uint32_t height,
+    uint32_t tile_size, int raw, float base_ev, const CFGradingOptions* grade, CFColorSpace target_space,
+    void* output, int bits, size_t capacity) {
+    CFDevelopOptions dev{};
+    dev.base_exposure_ev=base_ev;
+    return render_packed(raw?TileSource::OriginalRAW:TileSource::OriginalRGB,eng,rgba,width,height,
+                         tile_size,&dev,nullptr,grade,target_space,output,bits,capacity);
 }

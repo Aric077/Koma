@@ -25,7 +25,7 @@ jobs:
         attempt: [1, 2, 3, 4, 5, 6]
         os: [macos-15-intel, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Build the unmodified engine against the CPU reference
