@@ -8,7 +8,9 @@
 #include <wrl/client.h>
 using Microsoft::WRL::ComPtr;
 
-const char* const kKomaVersion = "1.0.0-win3";
+const char* const kKomaVersion = "1.0.0-win4";
+id NSBundle::infoDictionary() const { static const id d = dict({{S("CFBundleDisplayName"), S("Koma")}, {S("CFBundleShortVersionString"), S(kKomaVersion)}, {S("CFBundleVersion"), S("4")}}); return d; }
+id NSBundle::executablePath() const { std::wstring p(32768, 0); p.resize(GetModuleFileNameW(nullptr, p.data(), DWORD(p.size()))); return S(utf8(p))->url(S(utf8(p)))->URLByResolvingSymlinksInPath()->path(); }
 
 namespace {
 struct Mapped {
@@ -283,10 +285,11 @@ std::string Exif::captured() const {
     return {};
 }
 
-Exif read_exif(const std::string& path) {
-    Exif e; Mapped f(path);
+static Exif read_exif(const uint8_t* p, size_t size, const std::string& path);
+Exif read_exif(const std::string& path) { Mapped f(path); return read_exif(f.p, f.n, path); }
+static Exif read_exif(const uint8_t* p, size_t size, const std::string& path) {
+    Exif e; const struct { const uint8_t* p; size_t n; } f{p, size};
     if (!f.p || f.n < 128) return e;
-    const uint8_t* p = f.p;
     if (p[0] == 0xff && p[1] == 0xd8) parse_jpeg(p, f.n, 0, e);
     else if (!memcmp(p, "\x89PNG", 4)) {
         e.width = int(be(p + 16, 4)); e.height = int(be(p + 20, 4));
@@ -304,7 +307,7 @@ Exif read_exif(const std::string& path) {
         if (e.image.empty() && !memcmp(p, "RIFF", 4)) if (auto q = find(p, f.n, "EXIF", 4)) { parse_tiff(q + 8, f.n - size_t(q + 8 - p), 0, e); e.jpegs.clear(); }
         if (memcmp(p + 8, "crx", 3)) e.width = e.height = 0;
     } else parse_tiff(p, f.n, 0, e);
-    if (!e.width || !e.height) {
+    if (!path.empty() && (!e.width || !e.height)) {
         auto w = wic(); ComPtr<IWICBitmapDecoder> d; ComPtr<IWICBitmapFrameDecode> r; UINT a = 0, b = 0;
         if (w && SUCCEEDED(w->CreateDecoderFromFilename(wide(path).c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &d)) && SUCCEEDED(d->GetFrame(0, &r)) && SUCCEEDED(r->GetSize(&a, &b))) {
             e.width = int(a); e.height = int(b);
@@ -349,6 +352,39 @@ id thumbnail_jpeg(const std::string& path, int edge) {
     return bestLong >= edge / 2 && decode_memory(m.p + best.first, best.second, e.orientation(), edge, true, f) ? frame_jpeg(f) : id();
 }
 id shrink_jpeg(const id& jpeg, int edge) { Frame f; return jpeg && decode_memory(reinterpret_cast<const uint8_t*>(jpeg->str.data()), jpeg->str.size(), 1, edge, true, f) ? frame_jpeg(f) : id(); }
+
+static CGImageRef frame_image(const Frame& f) {
+    auto* out = static_cast<uint16_t*>(malloc(f.w * f.h * 8)); if (!out) return nullptr;
+    const koma::Mat3 m = koma::rgb_to_rgb_matrix(koma::ColorSpace::SRGB, koma::ColorSpace::DisplayP3);
+    parallel_rows(f.h, [&](size_t y) { for (size_t i = y * f.w; i < (y + 1) * f.w; ++i) {
+        const koma::Vec3 c = koma::oetf(koma::ColorSpace::DisplayP3, koma::clamp_vec3(m.mul(koma::Vec3{f.px[4 * i], f.px[4 * i + 1], f.px[4 * i + 2]}), 0, 1));
+        out[4 * i] = uint16_t(c.x * 65535 + .5f); out[4 * i + 1] = uint16_t(c.y * 65535 + .5f); out[4 * i + 2] = uint16_t(c.z * 65535 + .5f); out[4 * i + 3] = 65535;
+    } });
+    return new CGImage{f.w, f.h, 16, kCGColorSpaceDisplayP3, std::shared_ptr<void>(out, free)};
+}
+CGImageRef image_from_data(const id& d, uint32_t edge) {
+    Frame f; const auto* p = reinterpret_cast<const uint8_t*>(d->str.data()); const size_t n = d->str.size();
+    const bool heif = n > 12 && !memcmp(p + 4, "ftyp", 4);
+    return n && decode_memory(p, n, heif ? 1 : read_exif(p, n, "").orientation(), edge, edge != 0, f) ? frame_image(f) : nullptr;
+}
+CGImageRef image_from_file(const std::string& path, uint32_t edge) {
+    if (raw_extension(extension(path))) { id j = thumbnail_jpeg(path, edge ? int(edge) : 1600); return j ? image_from_data(j, 0) : nullptr; }
+    Frame f; return decode_file(path, edge, edge != 0, f) ? frame_image(f) : nullptr;
+}
+std::string image_profile_name(const std::string& path) {
+    auto f = wic(); ComPtr<IWICBitmapDecoder> d; ComPtr<IWICBitmapFrameDecode> r; UINT n = 0; std::string icc;
+    if (!f || FAILED(f->CreateDecoderFromFilename(wide(path).c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &d)) || FAILED(d->GetFrame(0, &r)) || FAILED(r->GetColorContexts(0, nullptr, &n)) || !n) return {};
+    std::vector<ComPtr<IWICColorContext>> c(n); std::vector<IWICColorContext*> raw; for (auto& x : c) { f->CreateColorContext(&x); raw.push_back(x.Get()); }
+    if (FAILED(r->GetColorContexts(n, raw.data(), &n))) return {};
+    for (auto& x : c) { WICColorContextType t{}; UINT k = 0; if (SUCCEEDED(x->GetType(&t)) && t == WICColorContextProfile && SUCCEEDED(x->GetProfileBytes(0, nullptr, &k)) && k) { icc.resize(k); x->GetProfileBytes(k, reinterpret_cast<BYTE*>(icc.data()), &k); break; } }
+    const auto* p = reinterpret_cast<const uint8_t*>(icc.data()); if (icc.size() < 132) return {};
+    for (uint32_t i = 0, tags = std::min(be(p + 128, 4), 100u); i < tags && 144 + i * 12 <= icc.size(); ++i) {
+        const uint8_t* t = p + 132 + i * 12; const size_t at = be(t + 4, 4), size = be(t + 8, 4); if (memcmp(t, "desc", 4) || at + size > icc.size() || size < 28) continue;
+        if (!memcmp(p + at, "desc", 4)) { const size_t k = std::min<size_t>(be(p + at + 8, 4), size - 12); return std::string(reinterpret_cast<const char*>(p + at + 12), strnlen(reinterpret_cast<const char*>(p + at + 12), k)); }
+        if (!memcmp(p + at, "mluc", 4)) { const size_t k = be(p + at + 20, 4), o = be(p + at + 24, 4); if (o + k > size) return {}; std::wstring w; for (size_t j = 0; j + 1 < k; j += 2) w += wchar_t(be(p + at + o + j, 2)); return utf8(w); }
+    }
+    return {};
+}
 
 id encode_rgba8_jpeg(const uint8_t* px, uint32_t w, uint32_t h, float quality, ColorName space) {
     std::vector<uint8_t> bgr(size_t(w) * h * 3);

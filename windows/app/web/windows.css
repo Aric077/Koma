@@ -9,7 +9,7 @@ button, input, select, textarea { font-family: inherit; }
 
 /* Features that arrive in later stages of the Windows version. */
 #btn-border, [data-val="mount"], .toggle-row:has(#sw-date-back), #date-back-options, #btn-grid-diptych, #btn-lt-diptych, #btn-lt-export,
-#btn-open-diptych, #catalog-mount-ext, #btn-grid-mount, #smart-add, #ref-match-card, .preset-option:has(#look-with-mount) { display: none !important; }
+#btn-open-diptych, #catalog-mount-ext, #btn-grid-mount, .preset-option:has(#look-with-mount) { display: none !important; }
 
 /* Windows UI fonts are a little wider than the Mac ones: keep the toolbar on one line. */
 .titlebar-drag { gap: 10px; }

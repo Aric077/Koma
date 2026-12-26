@@ -87,7 +87,7 @@ struct NSRange { size_t location, length; };
 constexpr size_t NSNotFound = size_t(INT64_MAX);
 inline NSRange NSMakeRange(size_t a, size_t n) { return {a, n}; }
 enum { NSUTF8StringEncoding = 4 };
-enum { NSJSONWritingPrettyPrinted = 1, NSJSONWritingSortedKeys = 2, NSJSONWritingWithoutEscapingSlashes = 8, NSDataWritingAtomic = 1,
+enum { NSJSONWritingPrettyPrinted = 1, NSJSONWritingSortedKeys = 2, NSJSONWritingWithoutEscapingSlashes = 8, NSJSONReadingMutableContainers = 1, NSJSONReadingFragmentsAllowed = 4, NSDataBase64DecodingIgnoreUnknownCharacters = 1, NSDataWritingAtomic = 1,
        NSDataReadingMappedIfSafe = 1, NSDirectoryEnumerationSkipsHiddenFiles = 4, NSDirectoryEnumerationSkipsPackageDescendants = 2 };
 
 struct Obj {
@@ -153,15 +153,19 @@ struct Obj {
     size_t count() const { return is(cls_NSArray) ? items.size() : map.size(); }
     id get(const id& key) const, at(size_t i) const;
     void set(const id& key, const id& v);
-    void removeObjectForKey(const id& k) { map.erase(k->str); }
-    void removeObjectsForKeys(const id& keys) { for (auto& k : keys->items) map.erase(k->str); }
+    void removeObjectForKey(const id& k);
+    void removeObjectsForKeys(const id& keys) { for (auto& k : keys->items) removeObjectForKey(k); }
     void removeAllObjects() { items.clear(); map.clear(); }
     void addEntriesFromDictionary(const id& d) { for (auto& [k, v] : d->map) map[k] = v; }
     id allKeys() const, allValues() const, firstObject() const, lastObject() const;
     void addObject(const id& v); void addObjectsFromArray(const id& a) { for (auto& v : std::vector<id>(a->items)) addObject(v); }
     bool containsObject(const id& v) const; size_t indexOfObject(const id& v) const;
+    id arrayByAddingObjectsFromArray(const id& a) const { id v = mutableCopy(); v->addObjectsFromArray(a); return v; }
     id subarrayWithRange(NSRange r) const; id componentsJoinedByString(const id& s) const;
-    void sortUsingSelector(const id& name);
+    void sortUsingSelector(const id& name); id sortedArrayUsingSelector(const id& name) const;
+    void sortUsingComparator(const std::function<int(id, id)>& f);
+    int compare(const id& o) const; bool isSubsetOfSet(const id& s) const; id valueForKey(const id& key) const;
+    NSRange rangeOfString(const id& s) const; id base64EncodedStringWithOptions(int) const; id URLByResolvingSymlinksInPath() const;
     // file attributes and dates
     unsigned long long fileSize() const; id fileModificationDate() const, fileType() const;
     double timeIntervalSince1970() const { return num; }
@@ -214,17 +218,21 @@ struct NSString {
 struct NSMutableString { static id stringWithString(const id& s) { return S(s->str); } };
 struct NSMutableArray { static id array() { return arr({}); } static id arrayWithCapacity(size_t) { return arr({}); }
     static id arrayWithObject(const id& v) { return arr({v}); } };
-struct NSMutableDictionary { static id dictionary() { return dict({}); } static id dictionaryWithDictionary(const id& d) { return d->mutableCopy(); } };
-struct NSSet { template<class... A> static id setWithObjects(const A&... a) { id s(new Obj(cls_NSSet)); for (const id& v : std::initializer_list<id>{a...}) if (v) s->addObject(v); return s; } };
+struct NSMutableDictionary { static id dictionary() { return dict({}); } static id dictionaryWithCapacity(size_t) { return dict({}); } static id dictionaryWithDictionary(const id& d) { return d->mutableCopy(); } };
+using NSComparisonResult = int;
+struct NSSet { static id setWithArray(const id& a) { id s(new Obj(cls_NSSet)); for (auto& v : a->items) s->addObject(v); return s; }
+    template<class... A> static id setWithObjects(const A&... a) { id s(new Obj(cls_NSSet)); for (const id& v : std::initializer_list<id>{a...}) if (v) s->addObject(v); return s; } };
 struct NSMutableSet { static id set() { return id(new Obj(cls_NSSet)); } };
 struct NSNull { static id null(); };
 struct NSData { static id dataWithBytes_length(const void* p, size_t n) { return make_data({static_cast<const char*>(p), n}); }
-    static id dataWithContentsOfFile(const id& path); static id dataWithContentsOfFile_options(const id& path, int) { return dataWithContentsOfFile(path); } };
+    static id dataWithContentsOfFile(const id& path); static id dataWithContentsOfURL(const id& u) { return dataWithContentsOfFile(u); }
+    static NSData* alloc() { static NSData d; return &d; } id initWithBase64EncodedString_options(const id& s, int) const; static id dataWithContentsOfFile_options(const id& path, int) { return dataWithContentsOfFile(path); } };
 struct NSMutableData : NSData { static id data() { return make_data({}); } static id dataWithLength(size_t n) { return make_data(std::string(n, '\0')); } };
 struct NSURL { static id fileURLWithPath(const id& p) { return nilObject.url(p); } static id fileURLWithPath_isDirectory(const id& p, bool) { return nilObject.url(p); } };
 struct NSDate { static id date(); };
 id make_date(double seconds);
 bool is_uuid(const id& text);
+struct NSBundle { static NSBundle* mainBundle() { static NSBundle b; return &b; } id infoDictionary() const, executablePath() const; id objectForInfoDictionaryKey(const id& k) const { return infoDictionary()[k]; } };
 struct NSUUID { static id UUID(); static NSUUID* alloc() { static NSUUID u; return &u; } id initWithUUIDString(const id& s) { return is_uuid(s) ? s : id(); } };
 struct NSCharacterSet { static int whitespaceAndNewlineCharacterSet() { return 0; } };
 struct NSLocale { static int localeWithLocaleIdentifier(const id&) { return 0; } };

@@ -14,11 +14,11 @@ PROPS = set("""count length bytes mutableBytes lastPathComponent pathExtension s
 stringByDeletingLastPathComponent lowercaseString uppercaseString path UTF8String fileSystemRepresentation intValue
 boolValue doubleValue floatValue stringValue firstObject lastObject allKeys allValues fileSize fileModificationDate fileType
 timeIntervalSince1970 UUIDString stringByStandardizingPath isFileURL URLByDeletingLastPathComponent
-URLByDeletingPathExtension""".split())
+URLByDeletingPathExtension URLByResolvingSymlinksInPath""".split())
 # our own C++ classes that stand in for AppKit objects are held by pointer
 POINTERS = set("panel alert confirm options picker next failure".split())
 POINTER_CALLS = set("settings tagName fileExtension indexOfSelectedItem".split())
-SELF_CALLS = set("softProofMode backupDirectory restorePanel".split())
+SELF_CALLS = set("agentProfiles softProofMode backupDirectory restorePanel".split())
 RAW_CLASSES = set("ChromaFilmAppDelegate CFLibraryStore KomaOutputView".split())
 WORDS = {"nil": "nullptr", "YES": "true", "NO": "false", "BOOL": "bool", "__block": "", "__strong": "", "__weak": "",
          "__unsafe_unretained": "", "_Nullable": "", "NSInteger": "int64_t", "NSUInteger": "size_t", "CGFloat": "double"}
@@ -117,6 +117,7 @@ class Translator:
                     while i < len(kids) and kids[i].k == "str": lits.append(kids[i].t); i += 1
                     out.append(Out(f'{ws}S({" ".join(lits)})', "()")); continue
                 if n.k == "num": out.append(Out(f"{ws}num({n.t})", "()")); i += 2; continue
+                if n.t == "-" and kids[i + 2].k == "num": out.append(Out(f"{ws}num(-{kids[i + 2].t})", "()")); i += 3; continue
                 if n.t in ("YES", "NO"): out.append(Out(f"{ws}num({WORDS[n.t]})", "()")); i += 2; continue
                 if n.t == "(": out.append(Out(f"{ws}num({self.text(n.kids)})", "()")); i += 2; continue
                 if n.t == "[":
@@ -142,6 +143,7 @@ class Translator:
                 i += 1; ret = ""; args = ""
                 while kids[i].t not in "({": ret += kids[i].ws + WORDS.get(kids[i].t, kids[i].t); i += 1
                 if kids[i].t == "(": args = self.text(kids[i].kids); i += 1
+                if ret.replace("*", "").strip() in ID_TYPES: ret = "id"
                 body = kids[i]; i += 1
                 if body.t != "{": self.fail(t, "block")
                 cap = "&" if refs else "="
@@ -173,6 +175,7 @@ class Translator:
                     name = "".join(x.t for x in kids[i + 1].kids[1:])
                     args = self.text(kids[i + 2].kids)
                     out.append(Out(f"{ws}std::function<void({args})> {name}", "id")); i += 3; continue
+                if s == "__autoreleasing": i += 1; continue
                 if s in ID_TYPES or s == "id":
                     j = i + 1
                     if peek(j) == "<":
@@ -182,7 +185,9 @@ class Translator:
                             if not d: break
                     if s == "id" or peek(j) == "*":
                         if s != "id": j += 1
-                        while peek(j) in ("__strong", "__weak"): j += 1
+                        while peek(j) in ("__strong", "__weak", "__autoreleasing"): j += 1
+                        if peek(j) == "(" and kids[j].kids and kids[j].kids[0].t == "^":   # a block type that returns an object
+                            out.append(Out(f"{ws}std::function<id({self.text(kids[j + 1].kids)})> {''.join(x.t for x in kids[j].kids[1:])}", "id")); i = j + 2; continue
                         decl = True; out.append(Out(ws + "id", "id")); i = j
                         if i < len(kids) and kids[i].k == "id" and not kids[i].ws: kids[i].ws = " "
                         continue

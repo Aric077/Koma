@@ -27,13 +27,16 @@ id num_int(int64_t n) { id v = make(cls_NSNumber); v->whole = n; v->num = double
 id num_bool(bool b) { id v = num_int(b); v->flag = true; return v; }
 id num_real(double d, bool single) { id v = make(cls_NSNumber); v->num = d; v->whole = std::abs(d) < 9e18 ? int64_t(d) : 0; v->real = true; v->floating = single; return v; }
 id arr(std::initializer_list<id> l) { id v = make(cls_NSArray); for (auto& x : l) v->items.push_back(x); return v; }
-id dict(std::initializer_list<std::pair<id, id>> l) { id v = make(cls_NSDictionary); for (auto& [k, x] : l) if (x) v->map[k->str] = x; return v; }
+// Numbers are keys too; a control character keeps 5 and @"5" apart.
+static std::string map_key(const id& k) { return k->is(cls_NSNumber) ? "\x01" + k->stringValue()->str : k->str; }
+static id key_object(const std::string& k) { return !k.empty() && k[0] == 1 ? num(atof(k.c_str() + 1)) : S(k); }
+id dict(std::initializer_list<std::pair<id, id>> l) { id v = make(cls_NSDictionary); for (auto& [k, x] : l) if (x) v->map[map_key(k)] = x; return v; }
 id NSNull::null() { static id v = make(cls_NSNull); return v; }
 bool is_boolean(const id& v) { return v->is(cls_NSNumber) && v->flag; }
 std::vector<id> iter(const id& c) {
     if (c->is(cls_NSArray)) return c->items;
     std::vector<id> out;
-    for (auto& [k, v] : c->map) out.push_back(c->is(cls_NSSet) ? v : S(k));
+    for (auto& [k, v] : c->map) out.push_back(c->is(cls_NSSet) ? v : key_object(k));
     return out;
 }
 
@@ -150,19 +153,54 @@ id Obj::url(const id& p) const { if (!p) return nullptr; id v = make(cls_NSURL);
 id Obj::path() const { return cls ? S(str) : id(); }
 bool Obj::getResourceValue_forKey(id* v, const id&) const { bool d = false; NSFileManager::defaultManager()->fileExistsAtPath_isDirectory(path(), &d); *v = num_bool(d); return true; }
 
-id Obj::get(const id& k) const { if (!is(cls_NSDictionary) || !k) return nullptr; auto i = map.find(k->str); return i == map.end() ? id() : i->second; }
+id Obj::get(const id& k) const { if (!is(cls_NSDictionary) || !k) return nullptr; auto i = map.find(map_key(k)); return i == map.end() ? id() : i->second; }
 id Obj::at(size_t i) const { return i < items.size() ? items[i] : id(); }
-void Obj::set(const id& k, const id& v) { if (!is(cls_NSDictionary)) return; if (v) map[k->str] = v; else map.erase(k->str); }
-id Obj::allKeys() const { id v = arr({}); for (auto& [k, x] : map) v->items.push_back(S(k)); return v; }
+void Obj::set(const id& k, const id& v) { if (!is(cls_NSDictionary)) return; if (v) map[map_key(k)] = v; else map.erase(map_key(k)); }
+id Obj::allKeys() const { id v = arr({}); for (auto& [k, x] : map) v->items.push_back(key_object(k)); return v; }
 id Obj::allValues() const { id v = arr({}); for (auto& [k, x] : map) v->items.push_back(x); return v; }
 id Obj::firstObject() const { return items.empty() ? id() : items.front(); }
 id Obj::lastObject() const { return items.empty() ? id() : items.back(); }
-void Obj::addObject(const id& v) { if (is(cls_NSSet)) map[v->str] = v; else if (cls) items.push_back(v); }
-bool Obj::containsObject(const id& v) const { return is(cls_NSSet) ? map.count(v->str) > 0 : indexOfObject(v) != NSNotFound; }
+void Obj::addObject(const id& v) { if (is(cls_NSSet)) map[map_key(v)] = v; else if (cls) items.push_back(v); }
+bool Obj::containsObject(const id& v) const { return is(cls_NSSet) ? map.count(map_key(v)) > 0 : indexOfObject(v) != NSNotFound; }
 size_t Obj::indexOfObject(const id& v) const { for (size_t i = 0; i < items.size(); ++i) if (items[i]->isEqual(v)) return i; return NSNotFound; }
 id Obj::subarrayWithRange(NSRange r) const { id v = arr({}); v->items.assign(items.begin() + r.location, items.begin() + r.location + r.length); return v; }
 id Obj::componentsJoinedByString(const id& s) const { std::string t; for (size_t i = 0; i < items.size(); ++i) t += (i ? s->str : "") + items[i]->description(); return S(t); }
 void Obj::sortUsingSelector(const id&) { std::stable_sort(items.begin(), items.end(), [](auto& a, auto& b) { return StrCmpLogicalW(wide(a->str).c_str(), wide(b->str).c_str()) < 0; }); }
+
+void Obj::removeObjectForKey(const id& k) { map.erase(map_key(k)); }
+id Obj::sortedArrayUsingSelector(const id&) const { id v = copy()->mutableCopy(); std::stable_sort(v->items.begin(), v->items.end(), [](auto& a, auto& b) { return a->compare(b) < 0; }); return v; }
+void Obj::sortUsingComparator(const std::function<int(id, id)>& f) { std::stable_sort(items.begin(), items.end(), [&](auto& a, auto& b) { return f(a, b) < 0; }); }
+int Obj::compare(const id& o) const {
+    if (is(cls_NSString)) { const std::wstring a = wide(str), b = wide(o->str); return a < b ? -1 : a > b; }
+    const double a = doubleValue(), b = o->doubleValue(); return a < b ? -1 : a > b;
+}
+bool Obj::isSubsetOfSet(const id& s) const { for (auto& [k, v] : map) if (!s->map.count(k)) return false; return true; }
+id Obj::valueForKey(const id& key) const { id out = arr({}); for (auto& v : items) out->items.push_back(elvis(v[key], NSNull::null())); return out; }
+NSRange Obj::rangeOfString(const id& s) const { const size_t at = str.find(s->str); return at == str.npos ? NSRange{NSNotFound, 0} : NSRange{wide(str.substr(0, at)).size(), s->length()}; }
+id Obj::base64EncodedStringWithOptions(int) const {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; std::string o; o.reserve(str.size() / 3 * 4 + 4); const size_t n = str.size();
+    for (size_t i = 0; i < n; i += 3) {
+        auto b = [&](size_t k) { return k < n ? uint32_t(uint8_t(str[k])) : 0u; }; const uint32_t v = b(i) << 16 | b(i + 1) << 8 | b(i + 2);
+        o += t[v >> 18]; o += t[v >> 12 & 63]; o += i + 1 < n ? t[v >> 6 & 63] : '='; o += i + 2 < n ? t[v & 63] : '=';
+    }
+    return S(std::move(o));
+}
+id NSData::initWithBase64EncodedString_options(const id& s, int) const {
+    std::string o; uint32_t v = 0; int have = 0;
+    for (unsigned char c : s->str) {
+        const int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+        if (d < 0) continue;
+        v = v << 6 | uint32_t(d); if ((have += 6) >= 8) { have -= 8; o += char(v >> have); }
+    }
+    return o.empty() ? id() : make_data(std::move(o));
+}
+id Obj::URLByResolvingSymlinksInPath() const {
+    HANDLE h = CreateFileW(wide(str).c_str(), 0, 7, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr); if (h == INVALID_HANDLE_VALUE) return copy();
+    std::wstring p(32768, 0); const DWORD n = GetFinalPathNameByHandleW(h, p.data(), DWORD(p.size()), VOLUME_NAME_DOS); CloseHandle(h);
+    if (!n || n >= p.size()) return copy();
+    p.resize(n); if (p.starts_with(L"\\\\?\\UNC\\")) p = L"\\\\" + p.substr(8); else if (p.starts_with(L"\\\\?\\")) p.erase(0, 4);
+    return url(S(utf8(p)));
+}
 
 std::string format(const std::string& f, const std::vector<FormatArg>& args) {
     std::string out; size_t n = 0;
@@ -299,11 +337,11 @@ bool write(std::string& o, const id& v, bool pretty, int level) {
     return true;
 }
 }
-id NSJSONSerialization::JSONObjectWithData_options(const id& d, int) {
+id NSJSONSerialization::JSONObjectWithData_options(const id& d, int options) {
     if (!d) return nullptr;
     Parser q{d->str.data(), d->str.data() + d->str.size()};
     id v = q.value(); q.ws();
-    return q.bad || q.p != q.e || !v->is(cls_NSArray | cls_NSDictionary) ? id() : v;
+    return q.bad || q.p != q.e || (!(options & NSJSONReadingFragmentsAllowed) && !v->is(cls_NSArray | cls_NSDictionary)) ? id() : v;
 }
 id NSJSONSerialization::dataWithJSONObject_options(const id& v, int o) { std::string s; return write(s, v, o & NSJSONWritingPrettyPrinted, 0) ? make_data(std::move(s)) : id(); }
 bool NSJSONSerialization::isValidJSONObject(const id& v) { std::string s; return v->is(cls_NSArray | cls_NSDictionary) && write(s, v, false, 0); }

@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 from threading import Lock
 
 
@@ -15,7 +16,8 @@ class Koma:
     """Start one local renderer. Use a context manager to close it on exit."""
 
     def __init__(self, app, source, output, *, editor=False, images=False):
-        cmd = [Path(app).resolve() / "Contents/MacOS/Koma", "--agent",
+        app = Path(app).resolve()
+        cmd = [app / ("Koma.exe" if sys.platform == "win32" else "Contents/MacOS/Koma"), "--agent",
                Path(source).resolve(), Path(output).resolve()]
         if editor:
             cmd.append("--editor")

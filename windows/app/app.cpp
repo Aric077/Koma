@@ -3,6 +3,8 @@
 #include "foundation.hpp"
 #include "shell.hpp"
 #include "image_io.hpp"
+#include "graphics.hpp"
+#include "ai.hpp"
 #include "../engine/inflate.hpp"
 #include <bcrypt.h>
 #include <numbers>
@@ -13,6 +15,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <winsqlite/winsqlite3.h>
+#include <fcntl.h>
+#include <io.h>
 #define arc4random() ([] { uint32_t v = 0; BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&v), 4, BCRYPT_USE_SYSTEM_PREFERRED_RNG); return v; }())
 #define strncasecmp _strnicmp
 #define KOMA_USE_METAL_CANVAS 1
@@ -69,6 +73,10 @@ template<class T> static inline void write(T* p, simd_float4 v) {
 #include "KomaPhoto.hpp"
 #include "KomaRaster.hpp"
 // Selections are base64 of a size and a zlib stream.
+static id pack_selection(const uint8_t* pixels, uint32_t w, uint32_t h) {
+    const char size[] = {char(w >> 8), char(w), char(h >> 8), char(h)};
+    return make_data(std::string(size, 4) + zlib_deflate(pixels, size_t(w) * h))->base64EncodedStringWithOptions(0);
+}
 static id base64(const std::string& s) { DWORD n = 0; std::string out; CryptStringToBinaryA(s.data(), DWORD(s.size()), CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT, nullptr, &n, nullptr, nullptr); out.resize(n); return n && CryptStringToBinaryA(s.data(), DWORD(s.size()), CRYPT_STRING_BASE64, reinterpret_cast<BYTE*>(out.data()), &n, nullptr, nullptr) ? make_data(out) : id(); }
 static KomaRaster unpack_selection(id value) {
     if (!value->isKindOfClass(cls_NSString) || value->str.size() < 12 || value->str.size() > 6000000) return {};
@@ -144,12 +152,14 @@ static id encode_float_srgb_to_jpeg(const float* rgba, uint32_t w, uint32_t h, f
     for (size_t i = 0; i < px.size(); ++i) px[i] = uint8_t(std::lround(std::clamp(rgba[i], 0.f, 1.f) * 255));
     return encode_rgba8_jpeg(px.data(), w, h, quality, space);
 }
-static CGImageRef create_cgimage_from_srgb_float(const float* rgba, uint32_t w, uint32_t h, bool, CFStringRef space) {
+static CGImageRef create_cgimage_from_srgb_float(const float* rgba, uint32_t w, uint32_t h, bool, CFStringRef space = kCGColorSpaceSRGB) {
     auto* px = static_cast<uint8_t*>(malloc(size_t(w) * h * 4)); if (!px) return nullptr;
     for (size_t i = 0; i < size_t(w) * h * 4; ++i) px[i] = uint8_t(std::lround(std::clamp(rgba[i], 0.f, 1.f) * 255));
     return new CGImage{w, h, 8, space, std::shared_ptr<void>(px, free)};
 }
-static id encode_cgimage_to_jpeg(CGImageRef m, float q) { return encode_rgba8_jpeg(static_cast<const uint8_t*>(m->pixels.get()), uint32_t(m->w), uint32_t(m->h), q, m->space); }
+static id encode_cgimage_to_jpeg(CGImageRef m, float q) {
+    if (m->bits != 8) return encode_image(m, "jpg", q, std::string());
+    return encode_rgba8_jpeg(static_cast<const uint8_t*>(m->pixels.get()), uint32_t(m->w), uint32_t(m->h), q, m->space); }
 static CGImageRef create_matted_cgimage(CGImageRef m, id, id, bool);
 #include "KomaImageCodec.hpp"
 static int raw_preview(id path, id cache, bool readOnly, float** pixels, uint32_t* width, uint32_t* height) {
@@ -173,14 +183,14 @@ static int raw_preview(id path, id cache, bool readOnly, float** pixels, uint32_
 }
 
 // Encode beside the target, flush, then take a free name. An existing file is never replaced.
-static bool save_cgimage_to_url(CGImageRef cg, id url, id format, id* saved, ExportDestination* out, double quality, id source, bool keepMetadata, bool stripGPS, bool) {
+static bool save_cgimage_to_url(CGImageRef cg, id url, id format, id* saved, ExportDestination* out, double quality = .95, id source = nullptr, bool keepMetadata = true, bool stripGPS = true, bool = false) {
     if (!cg || !url || out->error) return false;
     id dir = url->URLByDeletingLastPathComponent(); HANDLE hold = ExportDestination::open(dir, FILE_SHARE_READ | FILE_SHARE_WRITE);
     if (hold == INVALID_HANDLE_VALUE) { out->error = ExportDestination::code(GetLastError()); return false; }
     struct Close { HANDLE h; ~Close() { CloseHandle(h); } } close{hold};
     if (!out->matches(hold)) { out->error = ESTALE; return false; }
     id data;
-    try { data = encode_image(cg, format->str, quality, keepMetadata ? export_exif(source->str, cg->w, cg->h, stripGPS) : std::string()); } catch (const std::bad_alloc&) { out->error = ENOMEM; return false; }
+    try { data = encode_image(cg, format->str, quality, keepMetadata && source ? export_exif(source->str, cg->w, cg->h, stripGPS) : std::string()); } catch (const std::bad_alloc&) { out->error = ENOMEM; return false; }
     if (!data) { out->error = EIO; return false; }
     const std::wstring temp = wide(dir->str + "\\.koma-" + NSUUID::UUID()->str);
     HANDLE f = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -202,6 +212,15 @@ static id safe_file_name(id name) {
     for (wchar_t c : w) { const bool bad = c < 32 || iswspace(c) || wcschr(L"/\\:*?\"<>|", c); s += bad ? L'_' : c; }
     (void)last; while (!s.empty() && s.back() == L'.') s.pop_back(); return S(utf8(s));
 }
+
+#include "ai_models.hpp"
+#include "KomaReferenceMatch.hpp"
+#include "KomaAutoGrade.hpp"
+#include "KomaSelection.hpp"
+#include "KomaBurstCluster.hpp"
+#include "KomaVisualProof.hpp"
+#include "KomaAgentProtocol.hpp"
+#include "editor_ipc.hpp"
 
 // ---- Library ------------------------------------------------------------------------------------
 struct CFLibraryStore {
@@ -245,7 +264,30 @@ id CFLibraryStore::thumbnailDataForPhotoId_preferOriginal(id pid, bool original)
     return jpg;
 }
 
+namespace KomaAgent {
+#define near near_
+// Names that Windows keeps for devices, or changes on writing, would not name the file the client asked for.
+static bool filename(id name) {
+    const std::string& s = name->str; if (!name->length() || s[0] == '.' || s.back() == '.' || s.back() == ' ' || s.size() > 255) return false;
+    for (unsigned char c : s) if (c < 32 || c == 127 || strchr("/\\:*?\"<>|", c)) return false;
+    static const std::set<std::string> devices{"con", "prn", "aux", "nul", "conin$", "conout$"}; const std::string stem = S(s.substr(0, s.find('.')))->lowercaseString()->str;
+    return !devices.count(stem) && !(stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && isdigit(uint8_t(stem[3])));
+}
+static bool photo(id folder, id name) {
+    if (!filename(name) || !cf_supported_extensions()->containsObject(name->pathExtension()->lowercaseString())) return false;
+    WIN32_FIND_DATAW f; HANDLE h = FindFirstFileW(wide(folder->stringByAppendingPathComponent(name)->str).c_str(), &f); if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h); const bool link = (f.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && (f.dwReserved0 == IO_REPARSE_TAG_SYMLINK || f.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+    return !(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !link;
+}
+#undef near
+}
+namespace KomaAgent { static id maskFields(); }
+#include "KomaAgent.hpp"
+#include "KomaAgentMasks.hpp"
+
 // ---- Controller -----------------------------------------------------------------------------------
+enum { NSControlStateValueOff, NSControlStateValueOn, NSControlStateValueMixed };
+static struct { int pageWorld = 0; } WKContentWorld;
 struct WKUserContentController {}; struct WKScriptMessage { id value; id body() const { return value; } };
 struct ChromaFilmAppDelegate;
 static ChromaFilmAppDelegate* activeController;
@@ -253,7 +295,8 @@ static ChromaFilmAppDelegate* activeController;
 struct ChromaFilmAppDelegate {
     CFEngineRef _engine = nullptr;
     dispatch_queue_t _gpuQueue = dispatch_queue_create("gpu", DISPATCH_QUEUE_SERIAL), _decodeQueue = dispatch_queue_create("decode", DISPATCH_QUEUE_CONCURRENT),
-        _libQueue = dispatch_queue_create("library", DISPATCH_QUEUE_SERIAL), _thumbQueue = dispatch_queue_create("thumbs", DISPATCH_QUEUE_CONCURRENT);
+        _libQueue = dispatch_queue_create("library", DISPATCH_QUEUE_SERIAL), _thumbQueue = dispatch_queue_create("thumbs", DISPATCH_QUEUE_CONCURRENT), _selectionQueue = dispatch_queue_create("selection", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t editorListener; id editorSession; struct { int state = 0; } editorMenu;
     std::atomic<uint64_t> _selectionTicket{0}; std::atomic<unsigned long> _pressure{0};
     dispatch_semaphore_t _decodeSem = dispatch_semaphore_create(std::clamp<long>(long(std::thread::hardware_concurrency() / 2), 2, 4));
     std::shared_ptr<DecodedPreviewEntry> _activePreview; uint32_t _prevW = 0, _prevH = 0; int _isRaw = 0, _renderVersion = CF_RENDER_VERSION; bool _jpegDisabled = false;
@@ -277,7 +320,8 @@ struct ChromaFilmAppDelegate {
 #include "ChromaFilmAppDelegate.KomaCatalogSession.decl"
 #include "ChromaFilmAppDelegate.KomaWebBridge.decl"
 #include "ChromaFilmAppDelegate.KomaExportService.decl"
-    void applyMetalCanvasPresentation(); void buildMainMenu() {} void presentExternalCatalogDialog() { callJS_withDict(S("onToast"), dict({{S("message"), S("此功能将在 Windows 版的后续阶段提供。")}})); }
+#include "ChromaFilmAppDelegate.KomaAgentSession.decl"
+    void applyMetalCanvasPresentation(); void buildMainMenu() {} void menuAgentConfig(id); void presentExternalCatalogDialog() { callJS_withDict(S("onToast"), dict({{S("message"), S("此功能将在 Windows 版的后续阶段提供。")}})); }
     void resolvePaths(); void initializeEngine_capacity(char* err, size_t cap); void reopenCatalog(id key); bool openCatalog(bool switching); void attach(); int start(); void terminate(); void quit();
     void serve(const WebRequest& r); void windowsMenu(int item); void about();
 };
@@ -295,6 +339,7 @@ static CGImageRef create_matted_cgimage(CGImageRef m, id, id, bool) { frame_noti
 #include "KomaCatalogSession.cpp.inc"
 #include "KomaWebBridge.cpp.inc"
 #include "KomaExportService.cpp.inc"
+#include "KomaAgentSession.cpp.inc"
 
 void ChromaFilmAppDelegate::applyMetalCanvasPresentation() {
     if (!metalCanvas) return;
@@ -344,6 +389,9 @@ void ChromaFilmAppDelegate::reopenCatalog(id key) {
     auto* next = new ChromaFilmAppDelegate; next->catalogKey = key;
     if (!next->openCatalog(true)) return;     // this catalog stays open; the failed controller owns no window
     if (metalCanvas) metalCanvas->present(nullptr);
+    // Keep the pipe open while the catalog changes. Calls still running here lose their session first.
+    if (editorListener && next->editorControlGranted()) { next->editorListener = editorListener; next->editorSession = editorSession; next->editorMenu.state = NSControlStateValueOn; editorSession = nullptr; editorListener = nullptr; }
+    else setEditorControl(false);
     ++_latestLoadTicket; webView.p = nullptr; window = nullptr; metalCanvas = nullptr; next->attach(); shell.load();
     // Work already queued may still point here, so the old controller itself is kept.
     dispatch_async(_gpuQueue, [this] { cf_engine_destroy(_engine); _engine = nullptr; });
@@ -383,13 +431,14 @@ void ChromaFilmAppDelegate::windowsMenu(int item) {
     add(1, "批量导入照片…\tCtrl+I", "Import Photos…\tCtrl+I"); add(2, "导入文件夹…", "Import a Folder…"); add(3, "导出当前成片…\tCtrl+E", "Export Current Photo…\tCtrl+E"); add(4, "刷新原片状态\tCtrl+R", "Refresh File Status\tCtrl+R"); add(0, "", "");
     add(5, "切换图库…", "Switch Catalog…"); add(6, "从旧图库创建副本…", "Import Legacy Catalog…"); add(7, "立即备份图库记录", "Back Up Catalog Now"); add(8, "从备份恢复图库…", "Restore Catalog from Backup…"); add(9, "导入旧版预设…", "Import Legacy Presets…"); add(0, "", "");
     add(10, "撤销\tCtrl+Z", "Undo\tCtrl+Z"); add(11, "重做\tCtrl+Shift+Z", "Redo\tCtrl+Shift+Z"); add(12, "图库目录\tCtrl+L", "Library Sidebar\tCtrl+L"); add(13, "图库网格\tCtrl+G", "Library Grid\tCtrl+G"); add(0, "", "");
+    add(editorListener ? -18 : 18, "允许 Agent 控制编辑窗口", "Allow Agent to Control Editor Window"); add(19, "复制 Agent 配置（MCP）…", "Copy Agent Configuration (MCP)…"); add(0, "", "");
     add(en ? 14 : -14, "简体中文", "简体中文"); add(en ? -15 : 15, "English", "English"); add(0, "", ""); add(16, "关于 Koma", "About Koma"); add(17, "退出", "Quit");
     switch (item ? item : shell.popup(m)) {
         case 1: presentImportDialog(); break;
         case 2: { auto* p = NSOpenPanel::openPanel(); p->canChooseFiles = false; p->canChooseDirectories = p->allowsMultipleSelection = true; p->title = S(en ? "Import folders" : "导入文件夹"); if (p->runModal() == NSModalResponseOK) importURLsAndRefresh_openFirst(p->URLs, true); break; }
         case 3: menuExportFile(nullptr); break; case 4: refreshCatalog(nullptr); break; case 5: menuCatalogs(nullptr); break; case 6: menuMigrate(nullptr); break; case 7: menuBackup(nullptr); break;
         case 8: menuRestore(nullptr); break; case 9: menuImportPresets(nullptr); break; case 10: menuUndoEdit(nullptr); break; case 11: menuRedoEdit(nullptr); break; case 12: menuToggleLibrary(nullptr); break;
-        case 13: menuToggleGrid(nullptr); break; case 14: menuSetLanguageZh(nullptr); break; case 15: menuSetLanguageEn(nullptr); break; case 16: about(); break; case 17: terminate(); break;
+        case 13: menuToggleGrid(nullptr); break; case 14: menuSetLanguageZh(nullptr); break; case 15: menuSetLanguageEn(nullptr); break; case 16: about(); break; case 17: terminate(); break; case 18: menuEditorControl(nullptr); break; case 19: menuAgentConfig(nullptr); break;
     }
 }
 
@@ -417,14 +466,14 @@ void ChromaFilmAppDelegate::terminate() {
     });
 }
 void ChromaFilmAppDelegate::quit() {
-    _batchCancelRequested = true; ++_latestLoadTicket; ShowWindow(shell.window, SW_HIDE);
+    setEditorControl(false); _batchCancelRequested = true; ++_latestLoadTicket; ShowWindow(shell.window, SW_HIDE);
     dispatch_async(_libQueue, [this] { dispatch_sync(_gpuQueue, [this] { if (_engine) cf_engine_destroy(_engine); _engine = nullptr; }); library->close(); dispatch_async(dispatch_get_main_queue(), [] { DestroyWindow(shell.window); }); });
 }
 
 static std::string read_text(const std::string& path) { id t = NSString::stringWithContentsOfFile_encoding(S(path), 4); return t ? t->str : ""; }
 int ChromaFilmAppDelegate::start() {
     if (!openCatalog(false)) return 1;
-    int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc); id urls = arr({});
+    int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc); id urls = arr({}); const bool editorNow = argc > 1 && !wcscmp(argv[1], L"--editor");
     for (int i = 1; i < argc; ++i) if (id p = S(utf8(argv[i])); !p->hasPrefix(S("-")) && NSFileManager::defaultManager()->fileExistsAtPath(p)) urls->addObject(NSURL::fileURLWithPath(p->stringByStandardizingPath()));
     LocalFree(argv); if (urls->count()) pendingOpenURLs = urls;
     const char* snap = getenv("CHROMAFILM_SNAPSHOT_OUT"); _snapshotMode = snap && *snap;
@@ -441,7 +490,7 @@ int ChromaFilmAppDelegate::start() {
     if (!shell.create("Koma", data->str, read_text(resourceRoot->str + "\\web\\windows.js"), !_snapshotMode, error)) {
         koma_message(S("无法启动界面"), S("Koma 需要 Microsoft Edge WebView2 运行时，请安装或修复后重试。（" + error + "）")); return 1;
     }
-    attach(); shell.load();
+    attach(); shell.load(); if (editorControlGranted() || editorNow) setEditorControl(true);
     std::thread([] { for (;;) { Sleep(3000);
         MEMORYSTATUSEX m{sizeof m}; GlobalMemoryStatusEx(&m); const bool tight = m.ullAvailPageFile < (1ull << 30), low = tight || m.ullAvailPhys < (500ull << 20);
         const unsigned long level = tight ? DISPATCH_MEMORYPRESSURE_CRITICAL : low ? DISPATCH_MEMORYPRESSURE_WARN : 0; auto* c = activeController; if (c->_pressure != level) c->handleMemoryPressure(level); } }).detach();
@@ -454,9 +503,52 @@ int ChromaFilmAppDelegate::start() {
     return shell_run();
 }
 
+// MCP configuration as text for the clipboard.
+void ChromaFilmAppDelegate::menuAgentConfig(id) {
+    const bool en = activeLanguage()->isEqualToString(S("en"));
+    auto choose = [&](const char* title, bool create) -> id {
+        auto* p = NSOpenPanel::openPanel(); p->canChooseFiles = false; p->canChooseDirectories = true; p->canCreateDirectories = create; p->title = S(title);
+        return p->runModal() == NSModalResponseOK ? p->URL : id();
+    };
+    id source = choose(en ? "Input folder that the Agent may read" : "选择允许 Agent 读取照片的文件夹（建议单独建一个）", false); if (!source) return;
+    id output = choose(en ? "Output folder for previews and exports" : "选择保存预览和成片的文件夹", true); if (!output) return;
+    NSAlert a; NSPopUpButton* what = NSPopUpButton::alloc();
+    a.messageText = S(en ? "Copy Koma MCP Configuration" : "复制 Koma 的 MCP 配置");
+    a.informativeText = S((en ? "Input folder: " : "读取照片　") + source->path()->str + (en ? "\nOutput folder: " : "\n保存结果　") + output->path()->str + (en
+        ? "\n\nWith preview images on, your Agent may send preview JPEGs to its cloud model. Window control lets local programs under your Windows account switch, edit, rate and export library photos; it stays on until you turn it off in this menu."
+        : "\n\n允许返回预览图后，所用 Agent 可能将预览图发送给云端模型。开启窗口控制后，本机同账户程序可切换图库照片、修改并保存编辑、选片打星、管理副本和批量导出；切换图库和重启后仍允许，可从菜单撤销。"));
+    what->addItemWithTitle(S(en ? "Preview images and window control" : "返回预览图，并允许控制编辑窗口")); what->addItemWithTitle(S(en ? "Preview images only" : "只返回预览图"));
+    what->addItemWithTitle(S(en ? "Window control only" : "只允许控制编辑窗口")); what->addItemWithTitle(S(en ? "Neither" : "都不需要"));
+    what->selectItemAtIndex(editorControlGranted() ? 0 : 1); a.accessoryView = what;
+    a.addButtonWithTitle(S(en ? "Copy JSON Configuration" : "复制 JSON 配置")); a.addButtonWithTitle(S(en ? "Copy Claude Code Command" : "复制 Claude Code 命令")); a.addButtonWithTitle(S(en ? "Copy Codex Command" : "复制 Codex 命令")); a.addButtonWithTitle(S(en ? "Cancel" : "取消"));
+    const int r = a.runModal(); if (r < NSAlertFirstButtonReturn || r > NSAlertThirdButtonReturn) return;
+    const int k = what->indexOfSelectedItem(); const bool images = k <= 1, editor = k == 0 || k == 2;
+    if (!rememberEditorControl(editor)) return;
+    std::string text = agentConfig(source, output, images, editor)->str;
+    if (r != NSAlertFirstButtonReturn) {
+        text = r == NSAlertSecondButtonReturn ? "claude mcp add koma -- " : "codex mcp add koma -- ";
+        auto quote = [&](const std::string& s) { text += "\"" + s + "\" "; };
+        quote(NSBundle::mainBundle()->executablePath()->str); text += "--mcp "; quote(source->path()->str); quote(output->path()->str); if (images) text += "--include-images "; if (editor) text += "--editor"; while (text.back() == ' ') text.pop_back();
+    }
+    const std::wstring w = wide(text); bool ok = false;
+    if (HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * 2)) {
+        memcpy(GlobalLock(m), w.c_str(), (w.size() + 1) * 2); GlobalUnlock(m);
+        if (OpenClipboard(shell.window)) { EmptyClipboard(); ok = SetClipboardData(CF_UNICODETEXT, m) != nullptr; CloseClipboard(); }
+        if (!ok) GlobalFree(m);
+    }
+    callJS_withDict(S("onToast"), dict({{S("message"), S(ok ? (en ? "Copied." : "已复制。") : (en ? "Failed to write to clipboard" : "无法写入剪贴板"))}}));
+}
+
 #undef self
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     setvbuf(stderr, nullptr, _IONBF, 0);
+    int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argc > 1 && (!wcscmp(argv[1], L"--mcp") || !wcscmp(argv[1], L"--agent") || !wcscmp(argv[1], L"--mcp-config"))) {
+        if (_fileno(stdout) < 0 && AttachConsole(ATTACH_PARENT_PROCESS)) { FILE* f; freopen_s(&f, "CONOUT$", "w", stdout); freopen_s(&f, "CONOUT$", "w", stderr); }
+        else { _setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY); }
+        (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED); id args = arr({}); for (int i = 0; i < argc; ++i) args->addObject(S(utf8(argv[i])));
+        activeController = new ChromaFilmAppDelegate; const int code = activeController->runAgent(args); fflush(nullptr); TerminateProcess(GetCurrentProcess(), UINT(code)); return code;
+    }
     if (FAILED(OleInitialize(nullptr))) return 1;
     const int code = (new ChromaFilmAppDelegate)->start();
     fflush(nullptr); TerminateProcess(GetCurrentProcess(), UINT(code)); return code;   // worker threads hold no unsaved state by now

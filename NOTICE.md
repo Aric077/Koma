@@ -86,3 +86,12 @@ The Windows port is a modified version of Koma under the Apache License 2.0. Cha
 Microsoft WebView2 SDK (Copyright (C) Microsoft Corporation, BSD-style license, see
 [`windows/app/licenses/WebView2-LICENSE.txt`](windows/app/licenses/WebView2-LICENSE.txt)). LibRaw is built from the
 same snapshot as above, as the separate, replaceable `libraw-koma.dll`.
+
+The packaged application also contains these models, converted for the machine learning runtime in Windows as described in
+[`windows/ai/README.md`](windows/ai/README.md):
+
+- **BiRefNet_lite** (subject mask) — Copyright (c) 2024 ZhengPeng, MIT License, see
+  [`windows/app/licenses/BiRefNet-LICENSE.txt`](windows/app/licenses/BiRefNet-LICENSE.txt)
+- **DINOv2-small** (burst similarity) — Copyright (c) Meta Platforms, Inc. and affiliates, Apache License 2.0, see
+  [`windows/app/licenses/DINOv2-LICENSE.txt`](windows/app/licenses/DINOv2-LICENSE.txt)
+- **SkySegmentation** (section 4), converted from the Core ML package to ONNX

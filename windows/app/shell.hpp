@@ -49,6 +49,11 @@ struct WebRequest { std::string path, query; std::function<void(id data, const c
 struct WebView {
     struct Core; Core* core = nullptr;
     void evaluateJavaScript_completionHandler(const id& js, std::function<void(id value, id error)> done);
+    // The arguments become the parameters of a function whose body is `js`; the values travel as JSON.
+    void callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(const id& js, const id& arguments, std::nullptr_t, int, std::function<void(id value, id error)> done) {
+        std::string names, values; for (auto& [k, v] : arguments->map) { const std::string list = NSJSONSerialization::dataWithJSONObject_options(arr({v}), 0)->str; names += (names.empty() ? "" : ",") + k; values += (values.empty() ? "" : ",") + list.substr(1, list.size() - 2); }
+        evaluateJavaScript_completionHandler(S("((" + names + ")=>{" + js->str + "})(" + values + ")"), std::move(done));
+    }
 };
 // Messages to a controller whose window has moved on go nowhere, as with nil.
 struct WebViewRef { WebView* p = nullptr; WebView* operator->() const { static WebView none; return p ? p : &none; } operator WebView*() const { return p; } };

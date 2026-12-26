@@ -79,8 +79,70 @@ static NSData* encode_cgimage"""),
     "ChromaFilmApp.mm": dict(skip=["initWithFrame_configuration", "draggingEntered", "draggingExited", "performDragOperation", "init", "startSession",
         "applicationDidFinishLaunching", "application_openURLs", "windowShouldClose", "applicationShouldTerminateAfterLastWindowClosed", "dealloc",
         "applicationShouldTerminate", "applicationWillTerminate", "webView_startURLSchemeTask", "webView_stopURLSchemeTask"], drop=["main"]),
-    "KomaRenderPipeline.inc": dict(skip=["runClosedLoopReferenceMatch_srcStats_entry_thumbDataUrl_forAgent",
-        "renderPhotoImageForId_fullRes_bits16_outFormatMm_outRecipeId_outFilmCode", "resolvePaths", "initializeEngine_capacity", "applyMetalCanvasPresentation"], patches=[
+    "KomaReferenceMatch.hpp": dict(patches=[
+        cut("KomaReferenceMatch.hpp", "            CGImageRef p3Img = CGBitmapContextCreateImage(ctx);", "        }\n        CGContextRelease(ctx);",
+            "            if (CGImageRef p3Img = CGBitmapContextCreateImage(ctx)) { *outThumbJpeg = encode_cgimage_to_jpeg(p3Img, 0.84f); CGImageRelease(p3Img); }\n"),
+    ]),
+    "KomaAutoGrade.hpp": {},
+    # The subject model, the sky model and the feature print run in app/ai_models.hpp; everything around them is the original.
+    "KomaSelection.hpp": dict(drop=["foreground"], patches=[
+        ("const Plane& in,Plane& out,", "const Plane& from,Plane& out,"), ("sum+=in[", "sum+=from["), ("sum-=in[", "sum-=from["),
+        cut("KomaSelection.hpp", "    static MLModel* model=nil;", "    constexpr int N=320;"),
+        cut("KomaSelection.hpp", "    auto array=[[MLMultiArray", "    float hi=*std::max_element",
+            """    if (data.empty())return {};
+    std::vector<float> input(3*N*N);
+    float avg[]={.485f,.456f,.406f},sd[]={.229f,.224f,.225f};
+    for(int c=0;c<3;c++)for(int i=0;i<N*N;i++)input[c*N*N+i]=(data[i*4+c]/255.f-avg[c])/sd[c];
+    Plane map=sky_scores(input,root,reason);
+    if (map.empty())return {};
+"""),
+    ]),
+    "KomaBurstCluster.hpp": dict(drop=["compute_feature_print"], patches=[
+        ("VNFeaturePrintObservation* fp = nil;", "std::vector<float> fp;"),
+        ("if (items[i].fp && items[j].fp) {", "if (!items[i].fp.empty() && !items[j].fp.empty()) {"),
+        cut("KomaBurstCluster.hpp", "                NSError* err = nil;\n                if ([items[i].fp computeDistance", "            } else {\n                d = stats_fallback_distance(items[i].stats, items[j].stats);\n            }\n            distMat",
+            "                d = feature_distance(items[i].fp, items[j].fp);\n                usedVision = true;\n"),
+        ("NSString* path = @\"\";", "NSString* filePath = @\"\";"), ("item.path", "item.filePath"),
+        ("apple_vision_feature_print", "dinov2_small_feature_print"),
+    ]),
+    "KomaVisualProof.hpp": dict(drop=["draw_label_pill"], patches=[
+        ("draw_label_pill(ctx, leftLabel ?: @\"ORIGINAL\"", "draw_pill(ctx, leftLabel ? leftLabel : @\"ORIGINAL\""), ("draw_label_pill(ctx, rightLabel ?: @\"GRADED\"", "draw_pill(ctx, rightLabel ? rightLabel : @\"GRADED\""),
+        ("return out ?: CGImageRetain(src);", "return out ? out : CGImageRetain(src);"), ("return out ?: CGImageRetain(rightImg);", "return out ? out : CGImageRetain(rightImg);"),
+        cut("KomaVisualProof.hpp", "    NSGraphicsContext* prev = [NSGraphicsContext currentContext];\n    NSGraphicsContext* nsCtx = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];\n    [NSGraphicsContext setCurrentContext:nsCtx];\n    NSDictionary* hdrAttr", "    NSString* summary",
+            """    draw_text(ctx, @"RGB HISTOGRAM", p1.origin.x, hudH - 22, 11, true, .78);
+    draw_text(ctx, @"TONE & RGB CURVES", p2.origin.x, hudH - 22, 11, true, .78);
+    draw_text(ctx, @"GAMUT & SCOPES", p3.origin.x, hudH - 22, 11, true, .78);
+"""),
+        cut("KomaVisualProof.hpp", "    [summary drawInRect:", "    CGImageRef out = CGBitmapContextCreateImage(ctx);\n    CGContextRelease(ctx);\n    return out;\n}\n\n} // namespace",
+            "    draw_text_box(ctx, summary, CGRectMake(p3.origin.x + 10, p3.origin.y + 8, p3.size.width - 20, p3.size.height - 16), 11, .92);\n"),
+    ]),
+    # Tool names, parameters and error codes stay as they are; only descriptions that would be untrue here change.
+    "KomaAgentProtocol.hpp": dict(patches=[
+        ("(on-device Apple Vision feature prints)", "(on-device feature prints)"), ("(Vision subject kind=5, Core ML sky kind=6)", "(subject kind=5, sky kind=6)"),
+        ("(JPG/PNG/10-bit HEIC/16-bit TIFF with EXIF and optional ISO/Apple HDR Gain Map via exportOptions.hdrGainMap)", "(JPG/PNG/16-bit TIFF with EXIF)"),
+        ("via koma_editor_export / koma_editor_batch_export.\"", "via koma_editor_export / koma_editor_batch_export. This Windows version cannot write HEIC or HDR gain maps yet, and it stores film borders, date stamps and mounts without drawing them.\""),
+    ]),
+    "KomaAgent.hpp": dict(drop=["filename", "photo"], patches=[
+        ("On-device Apple Vision burst similarity", "On-device burst similarity"), ("GPU Metal", "GPU"),
+        ("[[color substringFromIndex:1] rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@\"0123456789abcdefABCDEF\"].invertedSet].location!=NSNotFound", "color.UTF8String[1+strspn(color.UTF8String+1,\"0123456789abcdefABCDEF\")]"),
+    ]),
+    "KomaAgentMasks.hpp": {},
+    "KomaAgentSession.inc": dict(patches=[
+        ("__block NSDictionary* lastBase=nil;", "static NSDictionary* lastBase;"),   # one session per process
+        ("NSBundle.mainBundle.infoDictionary", "[NSBundle.mainBundle infoDictionary]"), ("owner.editorSession", "owner->editorSession"), ("return serve(mcp", "return KomaAgent::serve(mcp"), ("item.path", "item.filePath"), ("c.path=", "c.filePath="),
+        ("CGImageRef image=nil;", "CGImageRef image=nullptr;"),
+        ("![*jpeg length]", "!(*jpeg).length"),
+        cut("KomaAgentSession.inc", "                        NSMutableCharacterSet* bad=", "                        if (safe.length) vtag", "                        NSString* safe=safe_file_name(vname);\n"),
+        ("AgentControl.plist", "agent-control.json"),
+        cut("KomaAgentSession.inc", "    NSDictionary* prefs=[NSDictionary dictionaryWithContentsOfFile", "}\n\n- (BOOL)rememberEditorControl",
+            "    NSData* saved=[NSData dataWithContentsOfFile:[self editorApprovalPath]];\n    NSDictionary* prefs=saved ? [NSJSONSerialization JSONObjectWithData:saved options:0 error:nil] : nil;\n    return is_boolean(prefs[@\"allowEditor\"]) && [prefs[@\"allowEditor\"] boolValue];\n"),
+        ("![@{@\"allowEditor\":@(enabled)} writeToFile:[self editorApprovalPath] atomically:YES]", "![[NSJSONSerialization dataWithJSONObject:@{@\"allowEditor\":@(enabled)} options:0 error:nil] writeToFile:[self editorApprovalPath] atomically:YES]"),
+        ("Local programs under your macOS account", "Local programs under your Windows account"),
+        ("        if (!KomaOutput::valid(args[@\"exportOptions\"]))", """        if ([@[@"heic",@"heif"] containsObject:[args[@"output"] pathExtension].lowercaseString ?: @""] || [args[@"format"] isEqual:@"heic"] || [args[@"exportOptions"][@"hdrGainMap"] boolValue])
+            return failure(@"export_failed",@"HEIC and HDR gain maps are not available in the Windows version yet. Use JPEG, PNG or TIFF.");
+        if (!KomaOutput::valid(args[@"exportOptions"]))"""),
+    ]),
+    "KomaRenderPipeline.inc": dict(skip=["renderPhotoImageForId_fullRes_bits16_outFormatMm_outRecipeId_outFilmCode", "resolvePaths", "initializeEngine_capacity", "applyMetalCanvasPresentation"], patches=[
         # The canvas has its own D3D11 device, so every frame goes through the float path.
         cut("KomaRenderPipeline.inc", "    id<MTLDevice> dev = (__bridge", "    const CFSoftProofMode proof"),
         ("    id<MTLTexture> tex = nil;\n", ""),
@@ -93,7 +155,8 @@ static NSData* encode_cgimage"""),
         cut("KomaRenderPipeline.inc", "        self.metalCanvas.inputColorSpace", "        if (compareBuf) {",
             "        if (projDisplay) [self.metalCanvas uploadRGBAFloat32Buffer:projDisplay.get() width:dispW height:dispH isCompare:NO];\n"),
     ]),
-    "KomaCatalogSession.inc": dict(skip=["buildMainMenu", "menuAgentConfig", "presentExternalCatalogDialog"], drop=["agentConfig"], patches=[
+    "KomaCatalogSession.inc": dict(skip=["buildMainMenu", "menuAgentConfig", "presentExternalCatalogDialog"], patches=[
+        ("NSBundle.mainBundle.executablePath", "[NSBundle.mainBundle executablePath]"),
         cut("KomaCatalogSession.inc", "    if (self.editorMenu) {", "    if (notifyWeb) {"),
         cut("KomaCatalogSession.inc", "                ChromaFilmAppDelegate* next=", "            });\n        });\n    }];\n}\n\n- (void)menuCatalogs",
             "                [self reopenCatalog:key];\n"),
@@ -102,11 +165,9 @@ static NSData* encode_cgimage"""),
     "KomaWebBridge.inc": dict(patches=[
         ("message.body", "message->body()"),
         ("self.softProofMode = nextMode;", "[self setSoftProofMode:nextMode];"),
-        cut("KomaWebBridge.inc", "        uint64_t ticket=++_selectionTicket;\n        NSString* root", "        return;\n    }\n\n    if ([action isEqual:@\"gradeSample\"])",
-            """        [self callJS:@"onSelection" withDict:@{@"token":body[@"token"] ?: @0,@"photoId":pid,@"kind":@(kind),@"raster":@"",@"reason":@"%s"}];
-""" % LATER),
-        cut("KomaWebBridge.inc", "    if ([action isEqualToString:@\"pickReferencePhoto\"])", "}\n\n\n@end",
+        cut("KomaWebBridge.inc", "    if ([action isEqualToString:@\"mountExternalCatalog\"])", "}\n\n\n@end",
             "    [self callJS:@\"onToast\" withDict:@{@\"message\":@\"%s\"}];\n" % LATER),
+        ("请尝试 JPG / PNG / HEIC 格式", "请尝试 JPG / PNG / TIFF 格式"),
         cut("KomaWebBridge.inc", "                        NSMutableCharacterSet* bad", "                        if (!safe.length)", "                        NSString* safe = safe_file_name(vname);\n"),
         ("[NSPropertyListSerialization propertyList:presets\n                isValidForFormat:NSPropertyListBinaryFormat_v1_0]", "[NSJSONSerialization isValidJSONObject:presets]"),
         ("@([[NSBundle.mainBundle objectForInfoDictionaryKey:@\"KomaLibraryName\"] hasPrefix:@\"Koma Color\"])", "@NO"),
@@ -126,7 +187,7 @@ for name, opt in FILES.items():
         at = text.index("static ChromaFilmAppDelegate* activeController;")
         with open(os.path.join(OUT, "ChromaFilmTypes.hpp"), "w", encoding="utf-8", newline="\n") as f: f.write(text[:at])
         text = text[at:].split("\n", 1)[1]
-    with open(out, "w", encoding="utf-8", newline="\n") as f: f.write("// Generated from app/src/%s. Do not edit.\n" % name + text)
+    with open(out, "w", encoding="utf-8", newline="\n") as f: f.write("// Generated from app/src/%s. Do not edit.\n%s" % (name, "#pragma once\n" if out.endswith(".hpp") else "") + text)
     for s, line in sels.items(): used.setdefault(s, f"{name}:{line}")
     for cls, d in decls.items():
         with open(os.path.join(OUT, cls + "." + os.path.splitext(name)[0] + ".decl"), "w", encoding="utf-8", newline="\n") as f: f.write("\n".join(d) + "\n")
