@@ -1,0 +1,52 @@
+name: Original host code on the CPU reference
+
+on:
+  push:
+    branches: [windows-port]
+    paths:
+      - "engine/**"
+      - "recipes/**"
+      - "windows/mac_host/**"
+      - ".github/workflows/host-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  host:
+    # Intel runners have no Metal device but are readily available.
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the unmodified engine against the CPU reference
+        run: |
+          set -o pipefail
+          mkdir -p gen out
+          python3 windows/shadergen/msl_translate.py engine/shaders/chromafilm_kernels.metal gen
+          D="-DMTLCreateSystemDefaultDevice=KomaFakeDevice -DMTLFunctionConstantValues=KomaConstants -DMTLComputePipelineDescriptor=KomaPipelineDescriptor"
+          F="-std=c++20 -O2 -w -ferror-limit=8 -Iengine/include -Iengine/src -Iwindows/engine -Igen"
+          one() { clang++ $F "$@" 2>&1 | grep -A3 "error:" | head -30 | while IFS= read -r l; do echo "::error::$l"; done; }
+          one -fobjc-arc $D -c engine/src/cf_metal_engine.mm -o a.o &
+          one -fobjc-arc $D -c engine/src/cf_recipe.mm -o b.o &
+          one -fobjc-arc $D -c windows/mac_host/fake_metal.mm -o c.o &
+          one -c windows/engine/gpu_cpu.cpp -o d.o &
+          one -c windows/tests/golden.cpp -o e.o &
+          wait
+          clang++ a.o b.o c.o d.o e.o -framework Foundation -framework Metal -framework CoreImage -framework CoreGraphics \
+            -framework ImageIO -framework UniformTypeIdentifiers -lz -o golden 2>link.txt || { echo "::error::$(head -6 link.txt | tr '\n' ' ')"; exit 1; }
+      - name: Render every case
+        run: |
+          KOMA_DISABLE_METAL_CACHE=1 ./golden "$PWD/engine/shaders/chromafilm_kernels.metal" "$PWD/recipes/v1" windows/tests out 2>&1 | tee out/log.txt
+          rc="${PIPESTATUS[0]}"
+          [ "$rc" = 0 ] || echo "::error::$(tail -4 out/log.txt | tr '\n' ' ')"
+          exit "$rc"
+      - name: Publish as a release file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf mac-host-reference.tar.gz -C out .
+          gh release view mac-golden >/dev/null 2>&1 || gh release create mac-golden --prerelease --target "$GITHUB_SHA" \
+            --title "Mac reference data" --notes "Raw float output used to check the Windows port." || true
+          gh release upload mac-golden mac-host-reference.tar.gz --clobber

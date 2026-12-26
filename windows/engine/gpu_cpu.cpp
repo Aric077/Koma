@@ -80,10 +80,14 @@ struct Args {
     }
 };
 
+#ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4244 4305 4267 4101 4189 4100 4456 4838)
+#endif
 #include "cpu_kernels.inc"
+#ifdef _MSC_VER
 #pragma warning(pop)
+#endif
 
 class CpuGpu : public Gpu {
 public:
@@ -112,7 +116,7 @@ public:
         for (uint32_t y = 0; y < d.h; ++y) std::copy_n(s + y * stride * 4, d.w * 4, &d.d[size_t(y) * d.w * 4]);
     }
     void copy(const Tex& a, const Tex& b) override { static_cast<Tex2&>(*b).t.d = static_cast<Tex2&>(*a).t.d; }
-    void dispatch(const char* kernel, std::initializer_list<Tex> tex, std::initializer_list<Arg> buf,
+    void dispatch(const char* kernel, const std::vector<Tex>& tex, const std::vector<Arg>& buf,
                   uint32_t w, uint32_t h) override {
         std::string k = kernel;
         size_t dot = k.find('.');

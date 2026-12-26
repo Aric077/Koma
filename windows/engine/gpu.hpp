@@ -2,7 +2,6 @@
 // Direct3D 12 for real use and a double precision CPU reference for checking.
 #pragma once
 #include <cstdint>
-#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -20,6 +19,7 @@ struct Arg {
     const void* bytes = nullptr;
     size_t size = 0;
     Arg(const Buf& b) : buffer(b) {}
+    Arg(const void* p, size_t n) : bytes(p), size(n) {}
     template<class T> Arg(const T* p) : bytes(p), size(sizeof(T)) {}
 };
 
@@ -34,8 +34,8 @@ public:
     virtual void upload(const Tex& t, const float* rgba, size_t stride) = 0;
     virtual void copy(const Tex& src, const Tex& dst) = 0;
     // `kernel` names the shader file: base name plus optional variant suffixes.
-    virtual void dispatch(const char* kernel, std::initializer_list<Tex> textures,
-                          std::initializer_list<Arg> buffers, uint32_t w, uint32_t h) = 0;
+    virtual void dispatch(const char* kernel, const std::vector<Tex>& textures,
+                          const std::vector<Arg>& buffers, uint32_t w, uint32_t h) = 0;
     // Submit everything recorded and wait. Throws on device failure.
     virtual void finish() = 0;
     virtual void readback(const Tex& t, float* rgba) = 0;

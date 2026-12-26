@@ -123,7 +123,7 @@ public:
         list_->CopyResource(static_cast<DxTexture&>(*dst).res.Get(), static_cast<DxTexture&>(*src).res.Get());
     }
 
-    void dispatch(const char* kernel, std::initializer_list<Tex> tex, std::initializer_list<Arg> buf,
+    void dispatch(const char* kernel, const std::vector<Tex>& tex, const std::vector<Arg>& buf,
                   uint32_t w, uint32_t h) override {
         const Shader& sh = shader(kernel);
         if (heap_used_ + kTable > kHeap) finish();
