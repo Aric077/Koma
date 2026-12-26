@@ -76,3 +76,13 @@ were validated against the following publicly published colorimetric datasets:
   — National Institute of Standards and Technology (NIST)
 - **BabelColor ColorChecker Average 30 Spectral Data** (`CC_Avg30_spectrum_CGATS`)
   — BabelColor
+
+---
+
+## 6. Windows Port (`windows/`)
+
+The Windows port is a modified version of Koma under the Apache License 2.0. Changes are listed in
+[`windows/README.md`](windows/README.md). It ships `WebView2Loader.dll` and an interface header derived from the
+Microsoft WebView2 SDK (Copyright (C) Microsoft Corporation, BSD-style license, see
+[`windows/app/licenses/WebView2-LICENSE.txt`](windows/app/licenses/WebView2-LICENSE.txt)). LibRaw is built from the
+same snapshot as above, as the separate, replaceable `libraw-koma.dll`.

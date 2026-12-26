@@ -1,0 +1,22 @@
+/* Windows look: the caption is drawn by the system, so the toolbar needs no room for window buttons. */
+html, body { font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; }
+button, input, select, textarea { font-family: inherit; }
+.titlebar-drag { padding-left: 18px; }
+#btn-windows-menu { padding: 0 11px; background: transparent; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .16); border-radius: 4px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+
+/* Features that arrive in later stages of the Windows version. */
+#btn-border, [data-val="mount"], .toggle-row:has(#sw-date-back), #date-back-options, #btn-grid-diptych, #btn-lt-diptych, #btn-lt-export,
+#btn-open-diptych, #catalog-mount-ext, #btn-grid-mount, #smart-add, #ref-match-card, .preset-option:has(#look-with-mount) { display: none !important; }
+
+/* Windows UI fonts are a little wider than the Mac ones: keep the toolbar on one line. */
+.titlebar-drag { gap: 10px; }
+.titlebar-group { min-width: 0; gap: 7px; }
+.titlebar-group > * { white-space: nowrap; flex: 0 0 auto; }
+.titlebar-group .glass-btn { padding: 0 11px; }
+.brand-wordmark, #gpu-badge { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+#photo-title, #gpu-badge-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brand-wordmark { max-width: 220px; }
+#gpu-badge { max-width: 210px; }
