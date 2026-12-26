@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  actions: write  # cancel the remaining attempts
 
 concurrency:
   group: golden
@@ -19,11 +20,15 @@ concurrency:
 
 jobs:
   golden:
-    # Hosted Macs are scarce, so ask for several kinds. One result is enough.
+    # Apple silicon runners are scarce and a queued job is dropped after 15 minutes, so
+    # queue again up to four times each. The first success cancels the rest. Intel runners
+    # have no usable Metal device.
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        os: [macos-26, macos-15, macos-15-intel]
+        attempt: [1, 2, 3, 4]
+        os: [macos-26, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -38,7 +43,9 @@ jobs:
         run: |
           mkdir out
           ./golden "$PWD/engine/shaders/chromafilm_kernels.metal" "$PWD/recipes/v1" windows/tests out 2>&1 | tee out/log.txt
-          exit "${PIPESTATUS[0]}"
+          rc="${PIPESTATUS[0]}"
+          [ "$rc" = 0 ] || echo "::error::$(tail -4 out/log.txt | tr '\n' ' ')"
+          exit "$rc"
       - name: Publish as a release file
         if: always() && hashFiles('out/index.txt') != ''
         env:
@@ -48,3 +55,8 @@ jobs:
           gh release view mac-golden >/dev/null 2>&1 || gh release create mac-golden --prerelease --target "$GITHUB_SHA" \
             --title "Mac reference data" --notes "Raw float output of the original Metal engine, used to check the Windows port." || true
           gh release upload mac-golden mac-golden-${{ matrix.os }}.tar.gz --clobber
+      - name: Cancel the remaining attempts
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID"
