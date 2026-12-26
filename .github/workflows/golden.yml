@@ -19,7 +19,12 @@ concurrency:
 
 jobs:
   golden:
-    runs-on: macos-15
+    # Hosted Macs are scarce, so ask for several kinds. One result is enough.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +44,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tar -czf mac-golden.tar.gz -C out .
+          tar -czf mac-golden-${{ matrix.os }}.tar.gz -C out .
           gh release view mac-golden >/dev/null 2>&1 || gh release create mac-golden --prerelease --target "$GITHUB_SHA" \
-            --title "Mac reference data" --notes "Raw float output of the original Metal engine, used to check the Windows port."
-          gh release upload mac-golden mac-golden.tar.gz --clobber
+            --title "Mac reference data" --notes "Raw float output of the original Metal engine, used to check the Windows port." || true
+          gh release upload mac-golden mac-golden-${{ matrix.os }}.tar.gz --clobber
