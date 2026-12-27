@@ -18,7 +18,7 @@ id thumbnail_jpeg(const std::string& path, int edge);                  // nil wh
 id shrink_jpeg(const id& jpeg, int edge);
 
 id encode_rgba8_jpeg(const uint8_t* rgba, uint32_t w, uint32_t h, float quality, ColorName space);
-id encode_image(CGImageRef image, const std::string& format, double quality, const std::string& exif);
+id encode_image(CGImageRef image, const std::string& format, double quality, const std::string& exif, bool gainMap = false, int* bits = nullptr);   // bits: what the file holds
 std::string export_exif(const std::string& source, size_t w, size_t h, bool stripGPS);
 CGImageRef image_from_file(const std::string& path, uint32_t edge);      // Display P3, 16 bits, upright; edge 0 keeps the size
 CGImageRef image_from_data(const id& data, uint32_t edge);

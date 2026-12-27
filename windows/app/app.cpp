@@ -27,7 +27,6 @@ inline tm* localtime_r(const time_t* t, tm* out) { return localtime_s(out, t) ? 
 
 #include "KomaLensDB.hpp"
 #include "frame.hpp"
-#include "CFFilmFrame.cpp.inc"
 #include "KomaRaw.hpp"
 
 // ---- RAW helper process: raw/main.cpp in koma-raw.exe -------------------------------------
@@ -116,6 +115,7 @@ struct ExportDestination {
     bool matches(HANDLE h) const { BY_HANDLE_FILE_INFORMATION n{}; return GetFileInformationByHandle(h, &n) && n.dwVolumeSerialNumber == identity.dwVolumeSerialNumber && n.nFileIndexHigh == identity.nFileIndexHigh && n.nFileIndexLow == identity.nFileIndexLow && !CompareFileTime(&n.ftCreationTime, &identity.ftCreationTime); }
     bool available(id dir) { if (error) return false; HANDLE h = open(dir, 7); if (h == INVALID_HANDLE_VALUE) error = code(GetLastError()); else { if (!matches(h)) error = ESTALE; CloseHandle(h); } return !error; }
     id message() const {
+        if (error == ENOTSUP) return S("这台电脑没有可用的 HEVC 编码器，无法写 HEIC。请从 Microsoft Store 安装“HEVC 视频扩展”，或改用 JPG / TIFF");
         if (error == EFBIG) return S("输出尺寸过大，请减小尺寸后重试");
         if (error == ENOMEM) return S("可用内存不足，请释放内存后重试");
         if (error == ENOSPC) return S("目标磁盘空间不足");
@@ -160,7 +160,6 @@ static CGImageRef create_cgimage_from_srgb_float(const float* rgba, uint32_t w, 
 static id encode_cgimage_to_jpeg(CGImageRef m, float q) {
     if (m->bits != 8) return encode_image(m, "jpg", q, std::string());
     return encode_rgba8_jpeg(static_cast<const uint8_t*>(m->pixels.get()), uint32_t(m->w), uint32_t(m->h), q, m->space); }
-static CGImageRef create_matted_cgimage(CGImageRef m, id, id, bool);
 #include "KomaImageCodec.hpp"
 static int raw_preview(id path, id cache, bool readOnly, float** pixels, uint32_t* width, uint32_t* height) {
     id attrs = NSFileManager::defaultManager()->attributesOfItemAtPath(path);
@@ -183,15 +182,15 @@ static int raw_preview(id path, id cache, bool readOnly, float** pixels, uint32_
 }
 
 // Encode beside the target, flush, then take a free name. An existing file is never replaced.
-static bool save_cgimage_to_url(CGImageRef cg, id url, id format, id* saved, ExportDestination* out, double quality = .95, id source = nullptr, bool keepMetadata = true, bool stripGPS = true, bool = false) {
+static bool save_cgimage_to_url(CGImageRef cg, id url, id format, id* saved, ExportDestination* out, double quality = .95, id source = nullptr, bool keepMetadata = true, bool stripGPS = true, bool gainMap = false) {
     if (!cg || !url || out->error) return false;
     id dir = url->URLByDeletingLastPathComponent(); HANDLE hold = ExportDestination::open(dir, FILE_SHARE_READ | FILE_SHARE_WRITE);
     if (hold == INVALID_HANDLE_VALUE) { out->error = ExportDestination::code(GetLastError()); return false; }
     struct Close { HANDLE h; ~Close() { CloseHandle(h); } } close{hold};
     if (!out->matches(hold)) { out->error = ESTALE; return false; }
-    id data;
-    try { data = encode_image(cg, format->str, quality, keepMetadata && source ? export_exif(source->str, cg->w, cg->h, stripGPS) : std::string()); } catch (const std::bad_alloc&) { out->error = ENOMEM; return false; }
-    if (!data) { out->error = EIO; return false; }
+    id data; int bits = cg->bits;
+    try { data = encode_image(cg, format->str, quality, keepMetadata && source ? export_exif(source->str, cg->w, cg->h, stripGPS) : std::string(), gainMap, &bits); } catch (const std::bad_alloc&) { out->error = ENOMEM; return false; }
+    if (!data) { out->error = format->str == "heic" ? ENOTSUP : EIO; return false; }
     const std::wstring temp = wide(dir->str + "\\.koma-" + NSUUID::UUID()->str);
     HANDLE f = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) { out->error = ExportDestination::code(GetLastError()); return false; }
@@ -200,7 +199,7 @@ static bool save_cgimage_to_url(CGImageRef cg, id url, id format, id* saved, Exp
     id stem = export_stem(url->lastPathComponent()); const std::string ext = url->pathExtension()->str;
     for (int n = 1; ok && n <= 10000; ++n) {
         id target = dir->URLByAppendingPathComponent(S(stem->str + (n > 1 ? " (" + std::to_string(n) + ")" : "") + "." + ext));
-        if (MoveFileExW(temp.c_str(), wide(target->str).c_str(), MOVEFILE_WRITE_THROUGH)) { if (saved) *saved = target; out->width = cg->w; out->height = cg->h; out->bitsPerChannel = size_t(cg->bits); return true; }
+        if (MoveFileExW(temp.c_str(), wide(target->str).c_str(), MOVEFILE_WRITE_THROUGH)) { if (saved) *saved = target; out->width = cg->w; out->height = cg->h; out->bitsPerChannel = size_t(bits); return true; }
         const DWORD e = GetLastError();
         if (e != ERROR_ALREADY_EXISTS && e != ERROR_FILE_EXISTS && !(e == ERROR_ACCESS_DENIED && NSFileManager::defaultManager()->fileExistsAtPath(target))) { out->error = ExportDestination::code(e); break; }
     }
@@ -221,6 +220,17 @@ static id safe_file_name(id name) {
 #include "KomaVisualProof.hpp"
 #include "KomaAgentProtocol.hpp"
 #include "editor_ipc.hpp"
+
+// Photo folders of other catalogs: the drives of this PC, and the part of a path after its drive or volume name (nil without one).
+static id NSTemporaryDirectory() { wchar_t p[MAX_PATH + 1]; GetTempPathW(MAX_PATH + 1, p); return S(utf8(p)); }
+static id drive_roots() { id a = arr({}); const DWORD all = GetLogicalDrives(); for (int i = 0; i < 26; ++i) if (all >> i & 1) a->addObject(S(std::string(1, char('A' + i)) + ":\\")); return a; }
+static id volume_tail(id path) {
+    std::string s = path->str; for (char& c : s) if (c == '\\') c = '/';
+    size_t at = std::string::npos; if (s.size() >= 3 && isalpha(uint8_t(s[0])) && s[1] == ':' && s[2] == '/') at = 3; else if (s.starts_with("/Volumes/")) { at = s.find('/', 9); if (at != std::string::npos) ++at; }
+    if (at == std::string::npos) return nullptr;
+    while (s.size() > at && s.back() == '/') s.pop_back(); return S(s.substr(at));
+}
+#include "KomaExternalCatalog.hpp"
 
 // ---- Library ------------------------------------------------------------------------------------
 struct CFLibraryStore {
@@ -321,19 +331,10 @@ struct ChromaFilmAppDelegate {
 #include "ChromaFilmAppDelegate.KomaWebBridge.decl"
 #include "ChromaFilmAppDelegate.KomaExportService.decl"
 #include "ChromaFilmAppDelegate.KomaAgentSession.decl"
-    void applyMetalCanvasPresentation(); void buildMainMenu() {} void menuAgentConfig(id); void presentExternalCatalogDialog() { callJS_withDict(S("onToast"), dict({{S("message"), S("此功能将在 Windows 版的后续阶段提供。")}})); }
+    void applyMetalCanvasPresentation(); void buildMainMenu() {} void menuAgentConfig(id);
     void resolvePaths(); void initializeEngine_capacity(char* err, size_t cap); void reopenCatalog(id key); bool openCatalog(bool switching); void attach(); int start(); void terminate(); void quit();
     void serve(const WebRequest& r); void windowsMenu(int item); void about();
 };
-static void frame_notice() {
-    static std::atomic<ULONGLONG> last{0}; const ULONGLONG now = GetTickCount64();
-    if (last && now - last < 60000) return;
-    last = now; activeController->callJS_withDict(S("onToast"), dict({{S("message"), S("这张照片设有片框、日期或装裱，当前 Windows 版还不会绘制，成片不含外框。")}}));
-}
-CGSize cf_frame_extent(CGSize input, const CFFilmFrameOptions&) { return input; }
-CGImageRef cf_apply_film_frame(CGImageRef m, const CFFilmFrameOptions&, bool, CFFrameInset* inset) { if (inset) *inset = {}; frame_notice(); return CGImageRetain(m); }
-static CGImageRef create_matted_cgimage(CGImageRef m, id, id, bool) { frame_notice(); return CGImageRetain(m); }
-
 #include "ChromaFilmApp.cpp.inc"
 #include "KomaRenderPipeline.cpp.inc"
 #include "KomaCatalogSession.cpp.inc"
@@ -361,6 +362,7 @@ CFLibraryStore* CFLibraryStore::open(id base, id cache) {
 bool ChromaFilmAppDelegate::openCatalog(bool switching) {
     resolvePaths(); auto* fm = NSFileManager::defaultManager();
     if (const char* over = getenv("CHROMAFILM_LIBRARY_DIR"); over && *over) { catalogRoot = S(over)->stringByStandardizingPath(); cachesBase = catalogRoot->stringByAppendingPathComponent(S("cache")); }
+    else if (fm->fileExistsAtPath(S(utf8(programFolder()) + "\\portable.txt"))) { catalogRoot = S(utf8(programFolder()) + "\\data"); cachesBase = catalogRoot->stringByAppendingPathComponent(S("cache")); }
     else { catalogRoot = S(known_folder(FOLDERID_RoamingAppData) + "\\Koma"); cachesBase = S(known_folder(FOLDERID_LocalAppData) + "\\Koma\\Cache"); }
     NSUserDefaults::standardUserDefaults()->file = catalogRoot->stringByAppendingPathComponent(S("settings.json"));
     id marker = catalogRoot->stringByAppendingPathComponent(S("current.txt")), last = NSString::stringWithContentsOfFile_encoding(marker, 4);

@@ -7,10 +7,6 @@ button, input, select, textarea { font-family: inherit; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .16); border-radius: 4px; }
 ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
 
-/* Features that arrive in later stages of the Windows version. */
-#btn-border, [data-val="mount"], .toggle-row:has(#sw-date-back), #date-back-options, #btn-grid-diptych, #btn-lt-diptych, #btn-lt-export,
-#btn-open-diptych, #catalog-mount-ext, #btn-grid-mount, .preset-option:has(#look-with-mount) { display: none !important; }
-
 /* Windows UI fonts are a little wider than the Mac ones: keep the toolbar on one line. */
 .titlebar-drag { gap: 10px; }
 .titlebar-group { min-width: 0; gap: 7px; }
@@ -20,3 +16,10 @@ button, input, select, textarea { font-family: inherit; }
 #photo-title, #gpu-badge-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brand-wordmark { max-width: 220px; }
 #gpu-badge { max-width: 210px; }
+
+/* Percent heights inside a flexible box, default button colours and the rims drawn above the page behave differently in WebView2. */
+.diptych-preview-stage img { position: absolute; inset: 0; margin: auto; }
+.glass-btn { background-color: transparent; }
+body.light-table-mode .film-dock-wrap, body.light-table-mode .inspector-card { visibility: hidden; }
+body.light-table-mode .film-dock-wrap *, body.light-table-mode .inspector-card * { visibility: hidden; }
+body:has(.diptych-backdrop.open) #liquid-glass-gl { visibility: hidden; }

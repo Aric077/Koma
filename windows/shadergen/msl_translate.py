@@ -190,6 +190,18 @@ def hlsl_histogram(k):
             f"    uint2 gid = gid3.xy;\n{hlsl(b)}\n}}\n")
 
 
+def inner_fast_path(s):
+    """Convolutions mirror each index at the edges. Away from the edges the mirror changes nothing, so those pixels run the
+    same loop without it. Same operations in the same order: the results are identical, bit by bit."""
+    def split(m):
+        ind, d, r, var, ax, size, body = m.groups()
+        loop = lambda e: f"for (int {d} = -{r}; {d} <= {r}; ++{d}) {{ int {var} = {e};{body}}}"
+        return (f"{ind}[branch] if (int(gid.{ax}) >= {r} && int(gid.{ax}) + {r} < {size}) {{ {loop(f'int(gid.{ax}) + {d}')} }}\n"
+                f"{ind}else {{ {loop(f'reflect_index(int(gid.{ax}) + {d}, {size})')} }}")
+    return re.sub(r"( *)for \(int (\w+) = -(\w+); \2 <= \3; \+\+\2\) \{\s*int (\w+) = reflect_index\(int\(gid\.([xy])\) \+ \2, (\w+)\);(.*?)\}",
+                  split, s, flags=re.S)
+
+
 def emit_hlsl(common, kernels, consts, out):
     out.mkdir(parents=True, exist_ok=True)
     pre = HLSL_PRE + "".join(f"#ifndef {c}\n#define {c} false\n#endif\n" for c in consts)
@@ -213,7 +225,7 @@ def emit_hlsl(common, kernels, consts, out):
                 s += f"cbuffer cb{i} : register(b{i}) {{ {typ} {name}; }}\n"
             else:
                 s += f"ConstantBuffer<{typ}> {name} : register(b{i});\n"
-        s += f"[numthreads(8, 8, 1)]\nvoid main(uint3 gid3 : SV_DispatchThreadID) {{\n    uint2 gid = gid3.xy;\n{hlsl(k.body)}\n}}\n"
+        s += f"[numthreads(8, 8, 1)]\nvoid main(uint3 gid3 : SV_DispatchThreadID) {{\n    uint2 gid = gid3.xy;\n{inner_fast_path(hlsl(k.body))}\n}}\n"
         (out / f"{k.name}.hlsl").write_text(s, encoding="utf-8")
 
 

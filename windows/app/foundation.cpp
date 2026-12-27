@@ -263,6 +263,7 @@ id NSDateFormatter::stringFromDate(const id& d) const {
 id NSUUID::UUID() { GUID g; (void)CoCreateGuid(&g); wchar_t b[40]; StringFromGUID2(g, b, 40); return S(utf8(b + 1, 36)); }
 bool is_uuid(const id& t) { GUID g; return t && t->str.size() == 36 && SUCCEEDED(CLSIDFromString((L"{" + wide(t->str) + L"}").c_str(), &g)); }
 NSScanner* NSScanner::scannerWithString(const id& s) { thread_local NSScanner n; n.text = s->str; n.at = n.text.data(); n.end = n.at + n.text.size(); return &n; }
+bool NSScanner::scanHexInt(unsigned* v) { char* e; const unsigned long x = strtoul(at, &e, 16); if (e == at) return false; at = e; if (v) *v = unsigned(x); return true; }
 bool NSScanner::scanFloat(float* v) { char* e; float x = strtof(at, &e); if (e == at) return false; at = e; if (v) *v = x; return true; }
 bool NSScanner::atEnd() const { return !at[strspn(at, " \t\r\n")]; }
 

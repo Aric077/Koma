@@ -5,7 +5,7 @@
 using NSModalResponse = int;
 using ModalHandler = std::function<void(int)>;
 enum { NSModalResponseCancel = 0, NSModalResponseOK = 1, NSAlertFirstButtonReturn = 1000, NSAlertSecondButtonReturn, NSAlertThirdButtonReturn };
-extern const id UTTypeImage, UTTypeRAWImage, UTTypeFolder;
+extern const id UTTypeImage, UTTypeRAWImage, UTTypeFolder, UTTypeJPEG, UTTypePNG, UTTypeTIFF;
 struct UTType { static id typeWithFilenameExtension(const id& e) { return e; } };
 
 // Dialog objects live until exit: a handful per session, and handlers keep pointers to them.
@@ -27,7 +27,7 @@ struct NSAlert {
 struct KomaOutputView;
 struct NSSavePanel {
     id title, message, prompt, nameFieldStringValue, directoryURL, allowedContentTypes, URL, URLs;
-    bool canChooseFiles = true, canChooseDirectories = false, canCreateDirectories = false, allowsMultipleSelection = false, accessoryViewDisclosed = false, save = true;
+    bool canChooseFiles = true, canChooseDirectories = false, canCreateDirectories = false, allowsMultipleSelection = false, accessoryViewDisclosed = false, treatsFilePackagesAsDirectories = false, save = true;
     KomaOutputView* accessoryView = nullptr;
     static NSSavePanel* savePanel() { return new NSSavePanel; }
     int runModal();
@@ -40,8 +40,8 @@ struct KomaOutputView {
     static KomaOutputView* alloc() { return new KomaOutputView; }
     KomaOutputView* initWithPanel(NSSavePanel*) { return this; }
     id settings() const { return chosen; }
-    id tagName() const { static const char* t[] = {"jpg", "png", "tiff16"}; return S(t[format]); }
-    id fileExtension() const { static const char* t[] = {"jpg", "png", "tif"}; return S(t[format]); }
+    id tagName() const { static const char* t[] = {"jpg", "png", "tiff16", "heic"}; return S(t[format]); }
+    id fileExtension() const { static const char* t[] = {"jpg", "png", "tif", "heic"}; return S(t[format]); }
 };
 struct NSWorkspace { static NSWorkspace* sharedWorkspace() { static NSWorkspace w; return &w; } void activateFileViewerSelectingURLs(const id& urls); };
 
@@ -66,7 +66,6 @@ struct MetalCanvas {
     void present(const NSRect* css);          // null hides it
     struct Core; Core* core = nullptr;
 };
-inline CGPoint CGPointMake(double x, double y) { return {x, y}; }
 
 struct ShellEvents {
     std::function<void(id body)> message;

@@ -1,2 +1,24 @@
 1 24 "utf8.manifest"
 1 ICON "koma.ico"
+#include <winver.h>
+1 VERSIONINFO
+FILEVERSION 1,0,0,5
+PRODUCTVERSION 1,0,0,5
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "ProductName", "Koma"
+      VALUE "FileDescription", "Koma"
+      VALUE "ProductVersion", "1.0.0-win5"
+      VALUE "FileVersion", "1.0.0.5"
+      VALUE "LegalCopyright", "Koma authors, Apache-2.0. Windows port with changes, see NOTICE.md."
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

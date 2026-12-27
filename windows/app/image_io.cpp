@@ -1,4 +1,5 @@
 #include "image_io.hpp"
+#include "heif.hpp"
 #undef self
 #undef __attribute__
 #include "../../platform/common/koma_color_space.hpp"
@@ -8,8 +9,8 @@
 #include <wrl/client.h>
 using Microsoft::WRL::ComPtr;
 
-const char* const kKomaVersion = "1.0.0-win4";
-id NSBundle::infoDictionary() const { static const id d = dict({{S("CFBundleDisplayName"), S("Koma")}, {S("CFBundleShortVersionString"), S(kKomaVersion)}, {S("CFBundleVersion"), S("4")}}); return d; }
+const char* const kKomaVersion = "1.0.0-win5";
+id NSBundle::infoDictionary() const { static const id d = dict({{S("CFBundleDisplayName"), S("Koma")}, {S("CFBundleShortVersionString"), S(kKomaVersion)}, {S("CFBundleVersion"), S("5")}}); return d; }
 id NSBundle::executablePath() const { std::wstring p(32768, 0); p.resize(GetModuleFileNameW(nullptr, p.data(), DWORD(p.size()))); return S(utf8(p))->url(S(utf8(p)))->URLByResolvingSymlinksInPath()->path(); }
 
 namespace {
@@ -416,6 +417,11 @@ std::string export_exif(const std::string& source, size_t w, size_t h, bool stri
     return s;
 }
 
+static CGImageRef to_8_bits(CGImageRef m) {
+    const size_t n = m->w * m->h * 4; auto* out = static_cast<uint8_t*>(malloc(n)); if (!out) return nullptr; auto* p = static_cast<const uint16_t*>(m->pixels.get());
+    for (size_t i = 0; i < n; ++i) out[i] = uint8_t((p[i] + 128) / 257);
+    return new CGImage{m->w, m->h, 8, m->space, std::shared_ptr<void>(out, free)};
+}
 static id encode_tiff(CGImageRef m, const std::string& exif) {
     const size_t w = m->w, h = m->h, row = w * 6;
     if (row * h > 0xf0000000) return nullptr;
@@ -438,7 +444,21 @@ static id encode_tiff(CGImageRef m, const std::string& exif) {
     const uint32_t at = attach(s, image, photo, gps); memcpy(&s[4], &at, 4);
     return make_data(std::move(s));
 }
-id encode_image(CGImageRef m, const std::string& format, double quality, const std::string& exif) {
+static id encode_gray_jpeg(const GainMap& g, float quality) {
+    std::vector<uint8_t> bgr(g.px.size() * 3); for (size_t i = 0; i < g.px.size(); ++i) bgr[3 * i] = bgr[3 * i + 1] = bgr[3 * i + 2] = g.px[i];
+    return wic_encode(bgr.data(), uint32_t(g.w), uint32_t(g.h), GUID_ContainerFormatJpeg, quality, kCGColorSpaceSRGB);
+}
+id encode_image(CGImageRef m, const std::string& format, double quality, const std::string& exif, bool gainMap, int* bits) {
+    if (bits) *bits = m->bits;
+    if (format == "heic") {
+        if (!gainMap) return encode_heic(m, quality, exif, nullptr, icc_profile(m->space), bits);
+        CGImageRef base = m->bits == 16 ? to_8_bits(m) : CGImageRetain(m); if (!base) return nullptr;       // 8 bits beside a gain map, as in the original
+        const GainMap g = highlight_gain_map(m); id out = encode_heic(base, quality, exif, &g, icc_profile(m->space), bits); CGImageRelease(base); return out;
+    }
+    if (gainMap && format == "jpg") {
+        id base = encode_image(m, format, quality, exif), map = encode_gray_jpeg(highlight_gain_map(m), .9f); if (!base || !map) return nullptr;
+        return make_data(join_gain_map_jpeg(base->str, map->str));
+    }
     if (format == "tiff16") return m->bits == 16 ? encode_tiff(m, exif) : id();
     if (m->bits != 8 || (format != "jpg" && format != "png")) return nullptr;
     const bool jpg = format == "jpg"; const auto* px = static_cast<const uint8_t*>(m->pixels.get());

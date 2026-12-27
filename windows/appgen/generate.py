@@ -10,7 +10,6 @@ def cut(name, start, end, new=""):
     s = open(os.path.join(SRC, name), encoding="utf-8").read().replace("\r\n", "\n")
     a = s.index(start); return s[a:s.index(end, a + 1)], new
 
-LATER = "此功能将在 Windows 版的后续阶段提供。"
 FILES = {
     "KomaRaw.hpp": dict(drop=["koma_raw_semaphore", "koma_raw_ex", "koma_raw"]),
     "KomaPhoto.hpp": dict(drop=["read", "write"], patches=[
@@ -27,7 +26,7 @@ FILES = {
     "KomaLensDB.hpp": {},
     "KomaExport.hpp": dict(drop=["ExportDestination", "copy_export_exclusive", "publish_export", "ExportWriter"]),
     "KomaImageCodec.hpp": dict(drop=["encode_float_srgb_to_jpeg", "encode_cgimage_to_jpeg", "create_cgimage_from_srgb_float",
-        "create_matted_cgimage", "build_export_metadata", "encode_hdr_gain_map_data", "save_cgimage_to_url", "raw_preview"], patches=[
+        "build_export_metadata", "encode_hdr_gain_map_data", "save_cgimage_to_url", "raw_preview"], patches=[
         # one encoder for all previews
         ("""    CGColorSpaceRef cs = CGColorSpaceCreateWithName(wideGamut ? kCGColorSpaceDisplayP3 : kCGColorSpaceSRGB);
     CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, mapped?mapped.get():bytes.data(), size_t(w)*h*4, nullptr);
@@ -62,8 +61,20 @@ static NSData* encode_cgimage"""),
               "changed", "validateDimensions", "controlTextDidChange", "panel_validateURL_error", "settings"]),
 
 
+    # Catalogs written on Windows keep their drive letters, and a moved photo is looked for on every drive.
+    "KomaExternalCatalog.hpp": dict(patches=[
+        cut("KomaExternalCatalog.hpp", "    // Strip Windows drive letter prefix", "    return s;\n}\n\n// Smart read-only", ""),
+        ("NSArray<NSString*>* vols = [fm contentsOfDirectoryAtPath:@\"/Volumes\" error:nil];", "NSArray<NSString*>* vols = drive_roots();"),
+        cut("KomaExternalCatalog.hpp", "        NSString* volTail = nil;", "        for (NSString* vol in vols) {", "        NSString* volTail = volume_tail(normRoot);\n"),
+        ("NSString* vbase = [@\"/Volumes\" stringByAppendingPathComponent:vol];", "NSString* vbase = vol;"),
+        ("std::string rootCol = pathCols.count(\"ZMACROOT\") ? \"ZMACROOT\"", "std::string rootCol = pathCols.count(\"ZWINROOT\") ? (pathCols.count(\"ZMACROOT\") ? \"ZWINROOT, p.ZMACROOT\" : \"ZWINROOT\") : pathCols.count(\"ZMACROOT\") ? \"ZMACROOT\""),
+        ("[macRoot hasPrefix:@\"/\"] ? macRoot", "[macRoot hasPrefix:@\"/\"] || volume_tail(macRoot) ? macRoot"),
+        ("        if (!full.length) continue;\n", "        if (!full.length) continue;\n        if ([full hasPrefix:@\"/\"] && volume_tail([full substringFromIndex:1])) full = [full substringFromIndex:1];\n"),
+        ("    @try {\n", "    {\n        struct Clean { id path; ~Clean() { [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; } } cleanup{stageDir};\n"),
+        ("    } @finally {\n        [fm removeItemAtPath:stageDir error:nil];\n    }", "    }"),
+    ]),
     "CFLibraryStore.mm": dict(skip=["extractHeaderMetaForPath_width_height_capturedAt_camera",
-        "importExternalEntries_collections_sourceName", "saveGradedThumbnailFromJPEG_forPhotoId", "dealloc",
+        "saveGradedThumbnailFromJPEG_forPhotoId", "dealloc",
         "thumbnailDataForPhotoId_preferOriginal"], drop=["cf_sha256_id"], patches=[
         ("- (instancetype)initWithBaseDirectory:(NSString*)baseDir cacheDirectory:(NSString*)cacheDir {\n    self = [super init];\n    if (!self) return nil;\n",
          "- (BOOL)start:(NSString*)baseDir catalog:(NSString*)cacheDir {\n"),
@@ -75,7 +86,18 @@ static NSData* encode_cgimage"""),
         ("if (err) sqlite3_free(err);\n        return nil;", "if (err) sqlite3_free(err);\n        return NO;"),
         ("        sqlite3_finalize(st);\n    }\n    return self;", "        sqlite3_finalize(st);\n    }\n    return YES;"),
     ]),
-    "CFFilmFrame.mm": dict(only=["parse_ymd_digits", "fnv1a_32", "cf_format_quartz_date", "cf_parse_film_frame_options"]),
+    "CFMount.mm": dict(drop=["clean", "cf_photo_metadata", "backdrop"], patches=[
+        ("[m[@\"align\"] ?: @\"auto\" isEqual:@\"auto\"]", "[[NSString stringWithFormat:@\"%@\", m[@\"align\"] ?: @\"auto\"] isEqual:@\"auto\"]"),
+        ("NSGraphicsContext.currentContext.CGContext", "[NSGraphicsContext currentContext]->CGContext"),
+        ("[ink colorWithAlphaComponent:.5].CGColor", "[ink colorWithAlphaComponent:.5]"),
+    ]),
+    "CFFilmFrame.mm": dict(drop=["cf_extract_photo_date_ymd"], patches=[
+        cut("CFFilmFrame.mm", "    NSShadow* glow = [[NSShadow alloc] init];", "    NSDictionary* attrs = @{",
+            """    NSDictionary* glow = @{@"color": [NSColor colorWithSRGBRed:r green:g blue:b alpha:0.42], @"blur": @(std::max<CGFloat>(fontSize * 0.18, 1.2))};
+
+"""),
+        ("(__bridge CGImageRef)items.firstObject[@\"image\"]", "image_of(items.firstObject[@\"image\"])"), ("(__bridge CGImageRef)it[@\"image\"]", "image_of(it[@\"image\"])"),
+    ]),
     "ChromaFilmApp.mm": dict(skip=["initWithFrame_configuration", "draggingEntered", "draggingExited", "performDragOperation", "init", "startSession",
         "applicationDidFinishLaunching", "application_openURLs", "windowShouldClose", "applicationShouldTerminateAfterLastWindowClosed", "dealloc",
         "applicationShouldTerminate", "applicationWillTerminate", "webView_startURLSchemeTask", "webView_stopURLSchemeTask"], drop=["main"]),
@@ -119,8 +141,7 @@ static NSData* encode_cgimage"""),
     # Tool names, parameters and error codes stay as they are; only descriptions that would be untrue here change.
     "KomaAgentProtocol.hpp": dict(patches=[
         ("(on-device Apple Vision feature prints)", "(on-device feature prints)"), ("(Vision subject kind=5, Core ML sky kind=6)", "(subject kind=5, sky kind=6)"),
-        ("(JPG/PNG/10-bit HEIC/16-bit TIFF with EXIF and optional ISO/Apple HDR Gain Map via exportOptions.hdrGainMap)", "(JPG/PNG/16-bit TIFF with EXIF)"),
-        ("via koma_editor_export / koma_editor_batch_export.\"", "via koma_editor_export / koma_editor_batch_export. This Windows version cannot write HEIC or HDR gain maps yet, and it stores film borders, date stamps and mounts without drawing them.\""),
+        ("optional ISO/Apple HDR Gain Map", "optional ISO HDR Gain Map"),
     ]),
     "KomaAgent.hpp": dict(drop=["filename", "photo"], patches=[
         ("On-device Apple Vision burst similarity", "On-device burst similarity"), ("GPU Metal", "GPU"),
@@ -138,11 +159,8 @@ static NSData* encode_cgimage"""),
             "    NSData* saved=[NSData dataWithContentsOfFile:[self editorApprovalPath]];\n    NSDictionary* prefs=saved ? [NSJSONSerialization JSONObjectWithData:saved options:0 error:nil] : nil;\n    return is_boolean(prefs[@\"allowEditor\"]) && [prefs[@\"allowEditor\"] boolValue];\n"),
         ("![@{@\"allowEditor\":@(enabled)} writeToFile:[self editorApprovalPath] atomically:YES]", "![[NSJSONSerialization dataWithJSONObject:@{@\"allowEditor\":@(enabled)} options:0 error:nil] writeToFile:[self editorApprovalPath] atomically:YES]"),
         ("Local programs under your macOS account", "Local programs under your Windows account"),
-        ("        if (!KomaOutput::valid(args[@\"exportOptions\"]))", """        if ([@[@"heic",@"heif"] containsObject:[args[@"output"] pathExtension].lowercaseString ?: @""] || [args[@"format"] isEqual:@"heic"] || [args[@"exportOptions"][@"hdrGainMap"] boolValue])
-            return failure(@"export_failed",@"HEIC and HDR gain maps are not available in the Windows version yet. Use JPEG, PNG or TIFF.");
-        if (!KomaOutput::valid(args[@"exportOptions"]))"""),
     ]),
-    "KomaRenderPipeline.inc": dict(skip=["renderPhotoImageForId_fullRes_bits16_outFormatMm_outRecipeId_outFilmCode", "resolvePaths", "initializeEngine_capacity", "applyMetalCanvasPresentation"], patches=[
+    "KomaRenderPipeline.inc": dict(skip=["resolvePaths", "initializeEngine_capacity", "applyMetalCanvasPresentation"], patches=[
         # The canvas has its own D3D11 device, so every frame goes through the float path.
         cut("KomaRenderPipeline.inc", "    id<MTLDevice> dev = (__bridge", "    const CFSoftProofMode proof"),
         ("    id<MTLTexture> tex = nil;\n", ""),
@@ -155,7 +173,7 @@ static NSData* encode_cgimage"""),
         cut("KomaRenderPipeline.inc", "        self.metalCanvas.inputColorSpace", "        if (compareBuf) {",
             "        if (projDisplay) [self.metalCanvas uploadRGBAFloat32Buffer:projDisplay.get() width:dispW height:dispH isCompare:NO];\n"),
     ]),
-    "KomaCatalogSession.inc": dict(skip=["buildMainMenu", "menuAgentConfig", "presentExternalCatalogDialog"], patches=[
+    "KomaCatalogSession.inc": dict(skip=["buildMainMenu", "menuAgentConfig"], patches=[
         ("NSBundle.mainBundle.executablePath", "[NSBundle.mainBundle executablePath]"),
         cut("KomaCatalogSession.inc", "    if (self.editorMenu) {", "    if (notifyWeb) {"),
         cut("KomaCatalogSession.inc", "                ChromaFilmAppDelegate* next=", "            });\n        });\n    }];\n}\n\n- (void)menuCatalogs",
@@ -165,9 +183,7 @@ static NSData* encode_cgimage"""),
     "KomaWebBridge.inc": dict(patches=[
         ("message.body", "message->body()"),
         ("self.softProofMode = nextMode;", "[self setSoftProofMode:nextMode];"),
-        cut("KomaWebBridge.inc", "    if ([action isEqualToString:@\"mountExternalCatalog\"])", "}\n\n\n@end",
-            "    [self callJS:@\"onToast\" withDict:@{@\"message\":@\"%s\"}];\n" % LATER),
-        ("请尝试 JPG / PNG / HEIC 格式", "请尝试 JPG / PNG / TIFF 格式"),
+        ("@\"image\": (__bridge id)img,", "@\"image\": image_id(img),"), ("panel.nameFieldStringValue", "panel->nameFieldStringValue"),
         cut("KomaWebBridge.inc", "                        NSMutableCharacterSet* bad", "                        if (!safe.length)", "                        NSString* safe = safe_file_name(vname);\n"),
         ("[NSPropertyListSerialization propertyList:presets\n                isValidForFormat:NSPropertyListBinaryFormat_v1_0]", "[NSJSONSerialization isValidJSONObject:presets]"),
         ("@([[NSBundle.mainBundle objectForInfoDictionaryKey:@\"KomaLibraryName\"] hasPrefix:@\"Koma Color\"])", "@NO"),

@@ -3,8 +3,7 @@
     python windows/tests/agent/run.py <folder with Koma.exe> <case> [extra arguments]
 
 The test sources stay as they are. Only the text listed here is replaced when they are loaded: paths, the preference
-file, a sample picture made with a macOS program, and the parts this version does not have yet (HEIC, HDR gain maps,
-film borders). Those are marked "not yet".
+file, a sample picture made with a macOS program, and the check for gain maps, which used ImageIO.
 """
 import os
 from pathlib import Path
@@ -15,6 +14,14 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 VERSION = re.search(r'kKomaVersion = "(.*?)"', (ROOT / "windows/app/image_io.cpp").read_text(encoding="utf-8"))[1]
 PATHS = [(' / "Contents/MacOS/Koma"', ' / "Koma.exe"')]
+GAIN_MAP = """def has_hdr_gain_map(path):
+    data = Path(path).read_bytes()
+    if path.suffix == ".heic":
+        return b"tmap" in data[:64] and b"infe" in data
+    second = data.find(b"\\xff\\xd8\\xff", 4)
+    return b"MPF\\0" in data[:second] and b"urn:iso:std:iso:ts:21496:-1\\0" in data[second:] and b"hdrgm:GainMapMax" in data[second:]
+
+"""
 CASES = {
     "cli": ("agent.py", [   # links to files need a special right on Windows, folder junctions do not
         ('(source / "link.png").symlink_to(root / "outside.png")', 'import _winapi; _winapi.CreateJunction(str(root), str(source / "link.png"))'),
@@ -25,20 +32,19 @@ CASES = {
         ('resolve() / "Contents"', 'resolve()'), ('app / "MacOS/Koma"', 'app / "Koma.exe"'),
         (re.compile(r'    subprocess\.run\(\["sips".*?DEVNULL\)\n', re.S),
          '    from PIL import Image\n    Image.radial_gradient("L").resize((1024, 1024)).convert("RGB").save(source / "样张.png")\n'),
-        ('plistlib.loads((app / "Info.plist").read_bytes())', repr({"CFBundleShortVersionString": VERSION, "CFBundleVersion": "4"})),
+        ('plistlib.loads((app / "Info.plist").read_bytes())', repr({"CFBundleShortVersionString": VERSION, "CFBundleVersion": "5"})),
     ], None),
     "editor": ("agent_editor.py", [
         ("AgentControl.plist", "agent-control.json"), ("plistlib.dumps({\"allowEditor\": value})", "json.dumps({\"allowEditor\": value}).encode()"),
-        ("assert image.width > 512", "assert image.width >= 512  # borders: not yet"),
     ], None),
     "systematic": ("agent_systematic.py", [], None),
     "perf": ("i18n_perf_ai_v2.py", [
         (re.compile(r"        assert len\(archives\) >= 1.*?\n"), ""), (re.compile(r"PASS Metal binary archive cache .*?; first"), "PASS repeated start (first"),
     ], "verify_metal_perf_and_cache(app)"),
     "dualtrack": ("i18n_perf_ai_v2.py", [], "verify_dual_track_and_cull_headless(app)"),
-    "live": ("i18n_perf_ai_v2.py", [('format="heic"', 'format="tiff16"'), ("HEIC P3", "TIFF P3; HEIC not yet")], "verify_i18n_and_editor_tools(app)"),
+    "live": ("i18n_perf_ai_v2.py", [], "verify_i18n_and_editor_tools(app)"),
     "optics": ("v12_optics_ai_assistant.py", [
-        ("            # 3. ISO 21496-1 / Apple HDR Gain Map export (HEIC & JPEG)\n", '            print(f"PASS grain {v0:.2f} < {v1:.2f} < {v2:.2f}, halation {r0:.2f} < {r1:.2f} < {r2:.2f}; HDR gain map: not yet")\n            return\n'),
+        (re.compile(r"def has_hdr_gain_map\(.*?(?=\ndef )", re.S), GAIN_MAP),
     ], "verify_optics_and_hdr(app)"),
     "assistant": ("v12_optics_ai_assistant.py", [], "verify_headless_ai_assistant(app)"),
     "assistant-live": ("v12_optics_ai_assistant.py", [], "verify_live_editor_ai_assistant(app)"),

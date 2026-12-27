@@ -90,6 +90,7 @@ enum { NSUTF8StringEncoding = 4 };
 enum { NSJSONWritingPrettyPrinted = 1, NSJSONWritingSortedKeys = 2, NSJSONWritingWithoutEscapingSlashes = 8, NSJSONReadingMutableContainers = 1, NSJSONReadingFragmentsAllowed = 4, NSDataBase64DecodingIgnoreUnknownCharacters = 1, NSDataWritingAtomic = 1,
        NSDataReadingMappedIfSafe = 1, NSDirectoryEnumerationSkipsHiddenFiles = 4, NSDirectoryEnumerationSkipsPackageDescendants = 2 };
 
+struct CGPoint; struct CGSize;
 struct Obj {
     Cls cls;
     std::atomic<long> refs{1};
@@ -169,6 +170,9 @@ struct Obj {
     // file attributes and dates
     unsigned long long fileSize() const; id fileModificationDate() const, fileType() const;
     double timeIntervalSince1970() const { return num; }
+    // drawing (graphics.cpp): text, and colours as four numbers
+    CGSize sizeWithAttributes(const id& a) const; void drawAtPoint_withAttributes(CGPoint p, const id& a) const;
+    id colorWithAlphaComponent(double a) const; id colorUsingColorSpace(int) const { return copy(); } void getRed_green_blue_alpha(double* r, double* g, double* b, double* a) const;
 };
 extern Obj nilObject;
 
@@ -240,7 +244,7 @@ struct NSLocale { static int localeWithLocaleIdentifier(const id&) { return 0; }
 struct NSDateFormatter { int locale = 0; id dateFormat; static NSDateFormatter* new_() { return new NSDateFormatter; }
     id stringFromDate(const id& date) const; };
 struct NSScanner { const char* at = nullptr; const char* end = nullptr; std::string text; static NSScanner* scannerWithString(const id& s);   // one per thread
-    bool scanFloat(float* v); bool atEnd() const; };
+    bool scanFloat(float* v); bool scanHexInt(unsigned* v); bool atEnd() const; };
 struct NSJSONSerialization {
     static id JSONObjectWithData_options(const id& data, int);
     static id dataWithJSONObject_options(const id& v, int options);

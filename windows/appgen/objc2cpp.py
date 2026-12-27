@@ -8,7 +8,7 @@ anything unexpected stops the build instead of being guessed.
 import re, sys
 
 ID_TYPES = set("""NSString NSMutableString NSDictionary NSMutableDictionary NSArray NSMutableArray NSSet NSMutableSet
-NSData NSMutableData NSNumber NSURL NSDate NSError UTType NSUUID NSNotification""".split())
+NSData NSMutableData NSNumber NSURL NSDate NSError UTType NSUUID NSNotification NSColor NSFont""".split())
 # id-valued properties reached with dot syntax
 PROPS = set("""count length bytes mutableBytes lastPathComponent pathExtension stringByDeletingPathExtension
 stringByDeletingLastPathComponent lowercaseString uppercaseString path UTF8String fileSystemRepresentation intValue

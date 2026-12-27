@@ -24,7 +24,7 @@ using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::RuntimeClass; using Microsoft::WRL::RuntimeClassFlags; using Microsoft::WRL::ClassicCom; using Microsoft::WRL::Make;
 
 AppShell shell;
-const id UTTypeImage = S("image"), UTTypeRAWImage = S("raw"), UTTypeFolder = S("folder");
+const id UTTypeImage = S("image"), UTTypeRAWImage = S("raw"), UTTypeFolder = S("folder"), UTTypeJPEG = S("jpg"), UTTypePNG = S("png"), UTTypeTIFF = S("tif");
 static bool english() {
     if (const char* e = getenv("KOMA_LANG"); e && *e) return !_strnicmp(e, "en", 2);
     return NSUserDefaults::standardUserDefaults()->stringForKey(S("koma.lang"))->isEqual(S("en"));
@@ -58,9 +58,12 @@ void koma_message(const id& title, const id& text) { NSAlert a; a.messageText = 
 
 // ---- File dialogs -----------------------------------------------------------
 namespace {
-enum { cFormat = 100, cSpace, cQuality, cMode, cA, cB, cEnlarge, cKeep, cGPS, cEstimate, cFolder, cGroup = 200 };
-struct Choice { DWORD format = 0, space = 0, mode = 0; int quality = 95, a = 2048, b = 2048; BOOL enlarge = FALSE, keep = TRUE, gps = TRUE; } last;
+enum { cFormat = 100, cSpace, cQuality, cMode, cA, cB, cEnlarge, cKeep, cGPS, cEstimate, cFolder, cHDR, cGroup = 200 };
+struct Choice { DWORD format = 0, space = 0, mode = 0; int quality = 95, a = 2048, b = 2048; BOOL enlarge = FALSE, keep = TRUE, gps = TRUE, hdr = FALSE; } last;
 
+bool lossy(DWORD format) { return format == 0 || format == 3; }
+const wchar_t* const outputExtension[] = {L"jpg", L"png", L"tif", L"heic"};
+void enable_quality(IFileDialogCustomize* c, DWORD format) { for (DWORD ctl : {DWORD(cQuality), DWORD(cHDR)}) c->SetControlState(ctl, lossy(format) ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE); }
 struct DialogEvents : RuntimeClass<RuntimeClassFlags<ClassicCom>, IFileDialogEvents, IFileDialogControlEvents> {
     NSSavePanel* panel; KomaOutputView* view; bool folderInstead = false; DWORD lastMode = 0; Choice chosen; std::wstring shown;
     DialogEvents(NSSavePanel* p) : panel(p), view(p->accessoryView), lastMode(last.mode) {}
@@ -73,14 +76,14 @@ struct DialogEvents : RuntimeClass<RuntimeClassFlags<ClassicCom>, IFileDialogEve
     bool read(IFileDialogCustomize* c, id& settings, std::wstring& problem) {
         Choice v = last;
         c->GetSelectedControlItem(cFormat, &v.format); c->GetSelectedControlItem(cSpace, &v.space); c->GetSelectedControlItem(cMode, &v.mode);
-        c->GetCheckButtonState(cEnlarge, &v.enlarge); c->GetCheckButtonState(cKeep, &v.keep); c->GetCheckButtonState(cGPS, &v.gps);
+        c->GetCheckButtonState(cEnlarge, &v.enlarge); c->GetCheckButtonState(cKeep, &v.keep); c->GetCheckButtonState(cGPS, &v.gps); c->GetCheckButtonState(cHDR, &v.hdr);
         if (!number(c, cQuality, 100, v.quality)) { problem = tr(L"请输入 1 至 100 的整数压缩质量", L"Enter a quality from 1 to 100"); return false; }
         const int hi = v.mode == 6 ? 400 : 32768;
         if ((v.mode && !number(c, cA, hi, v.a)) || (v.mode == 5 && !number(c, cB, hi, v.b))) {
             problem = v.mode == 6 ? tr(L"请输入 1 至 400 的整数百分比", L"Enter a percentage from 1 to 400") : tr(L"请输入 1 至 32768 的整数像素值", L"Enter a size from 1 to 32768 pixels"); return false;
         }
         static const char* spaces[] = {"sRGB", "displayP3", "adobeRGB", "proPhotoRGB"}; static const char* keys[] = {"", "longEdge", "shortEdge", "width", "height", "width", "percent"};
-        settings = dict({{S("colorSpace"), S(spaces[v.space & 3])}, {S("jpegQuality"), num(v.quality)}, {S("allowUpscale"), num(bool(v.enlarge))}, {S("hdrGainMap"), num(false)},
+        settings = dict({{S("colorSpace"), S(spaces[v.space & 3])}, {S("jpegQuality"), num(v.quality)}, {S("allowUpscale"), num(bool(v.enlarge))}, {S("hdrGainMap"), num(v.hdr && lossy(v.format))},
                          {S("keepMetadata"), num(bool(v.keep))}, {S("stripGPS"), num(bool(v.gps))}});
         if (v.mode) settings->set(S(keys[v.mode]), num(v.a));
         if (v.mode == 5) settings->set(S("height"), num(v.b));
@@ -108,7 +111,7 @@ struct DialogEvents : RuntimeClass<RuntimeClassFlags<ClassicCom>, IFileDialogEve
     STDMETHODIMP OnTypeChange(IFileDialog* d) override {       // the system's file type list and our format list show the same choice
         ComPtr<IFileDialogCustomize> c; UINT i = 0; DWORD now = 0;
         if (!view || !panel->save || FAILED(d->QueryInterface(IID_PPV_ARGS(&c))) || FAILED(d->GetFileTypeIndex(&i)) || !i || FAILED(c->GetSelectedControlItem(cFormat, &now)) || now == i - 1) return S_OK;
-        c->SetSelectedControlItem(cFormat, i - 1); c->SetControlState(cQuality, i == 1 ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE); refresh(c.Get());
+        c->SetSelectedControlItem(cFormat, i - 1); enable_quality(c.Get(), i - 1); refresh(c.Get());
         return S_OK;
     }
     STDMETHODIMP OnOverwrite(IFileDialog*, IShellItem*, FDE_OVERWRITE_RESPONSE* r) override { *r = FDEOR_ACCEPT; return S_OK; }   // numbered, never replaced
@@ -119,8 +122,8 @@ struct DialogEvents : RuntimeClass<RuntimeClassFlags<ClassicCom>, IFileDialogEve
             c->SetControlState(cA, item ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE); c->SetControlState(cB, item == 5 ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE); c->SetControlState(cEnlarge, item ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE);
         }
         if (ctl == cFormat) {
-            c->SetControlState(cQuality, item == 0 ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE);
-            ComPtr<IFileDialog> d; static const wchar_t* ext[] = {L"jpg", L"png", L"tif"};
+            enable_quality(c, item);
+            ComPtr<IFileDialog> d; auto* ext = outputExtension;
             if (panel->save && SUCCEEDED(c->QueryInterface(IID_PPV_ARGS(&d)))) {
                 LPWSTR n = nullptr; d->SetDefaultExtension(ext[item]); d->SetFileTypeIndex(item + 1);
                 if (SUCCEEDED(d->GetFileName(&n)) && n) { std::string s = S(utf8(n))->stringByDeletingPathExtension()->str + "." + utf8(ext[item]); CoTaskMemFree(n); d->SetFileName(wide(s).c_str()); }
@@ -140,17 +143,18 @@ void add_output_controls(IFileDialogCustomize* c) {
         c->StartVisualGroup(ctl + cGroup, label); c->AddComboBox(ctl); DWORD i = 0; for (auto t : items) c->AddControlItem(ctl, i++, t); c->SetSelectedControlItem(ctl, sel); c->EndVisualGroup();
     };
     auto edit = [&](DWORD ctl, const wchar_t* label, int v) { c->StartVisualGroup(ctl + cGroup, label); c->AddEditBox(ctl, std::to_wstring(v).c_str()); c->EndVisualGroup(); };
-    combo(cFormat, tr(L"文件格式", L"Format"), {tr(L"JPEG · 8 位", L"JPEG · 8-bit"), tr(L"PNG · 8 位无损", L"PNG · 8-bit Lossless"), tr(L"TIFF · 16 位", L"TIFF · 16-bit")}, last.format);
+    combo(cFormat, tr(L"文件格式", L"Format"), {tr(L"JPEG · 8 位", L"JPEG · 8-bit"), tr(L"PNG · 8 位无损", L"PNG · 8-bit Lossless"), tr(L"TIFF · 16 位", L"TIFF · 16-bit"), tr(L"HEIC · 10 位", L"HEIC · 10-bit")}, last.format);
     combo(cSpace, tr(L"色彩空间", L"Color Space"), {L"sRGB", L"Display P3", L"Adobe RGB (1998)", L"ProPhoto RGB (ROMM)"}, last.space);
-    edit(cQuality, tr(L"JPEG 质量", L"JPEG Quality"), last.quality);
+    edit(cQuality, tr(L"压缩质量", L"Quality"), last.quality);
     combo(cMode, tr(L"输出尺寸", L"Size"), {tr(L"原始尺寸", L"Original"), tr(L"长边", L"Long Edge"), tr(L"短边", L"Short Edge"), tr(L"宽度", L"Width"), tr(L"高度", L"Height"), tr(L"适合方框", L"Fit Box"), tr(L"百分比", L"Percent")}, last.mode);
     edit(cA, tr(L"数值（px 或 %）", L"Value (px or %)"), last.a); edit(cB, tr(L"方框高度（px）", L"Box Height (px)"), last.b);
     c->AddCheckButton(cEnlarge, tr(L"允许放大小图", L"Allow upscaling"), last.enlarge);
     c->AddCheckButton(cKeep, tr(L"保留拍摄元数据 (EXIF)", L"Keep Metadata (EXIF)"), last.keep);
     c->AddCheckButton(cGPS, tr(L"移除 GPS 位置", L"Strip GPS Location"), last.gps);
+    c->AddCheckButton(cHDR, tr(L"嵌入 HDR 增益图（JPEG / HEIC 高光）", L"HDR Gain Map (JPEG / HEIC highlights)"), last.hdr);
     c->AddText(cEstimate, tr(L"按成片尺寸等比输出，嵌入所选色彩配置", L"Scaled in proportion, with the chosen color profile"));
     c->SetControlState(cA, last.mode ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE); c->SetControlState(cB, last.mode == 5 ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE);
-    c->SetControlState(cEnlarge, last.mode ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE); c->SetControlState(cQuality, last.format == 0 ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE);
+    c->SetControlState(cEnlarge, last.mode ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE); enable_quality(c, last.format);
 }
 std::string shell_path(IShellItem* i) { LPWSTR p = nullptr; if (!i || FAILED(i->GetDisplayName(SIGDN_FILESYSPATH, &p))) return {}; std::string s = utf8(p); CoTaskMemFree(p); return s; }
 }
@@ -170,12 +174,14 @@ int NSSavePanel::runModal() {
     if (prompt) d->SetOkButtonLabel(wide(prompt->str).c_str());
     if (nameFieldStringValue) d->SetFileName(wide(nameFieldStringValue->str).c_str());
     if (directoryURL) { ComPtr<IShellItem> i; if (SUCCEEDED(SHCreateItemFromParsingName(wide(directoryURL->str).c_str(), nullptr, IID_PPV_ARGS(&i)))) d->SetFolder(i.Get()); }
-    static const COMDLG_FILTERSPEC outputs[] = {{L"JPEG", L"*.jpg;*.jpeg"}, {L"PNG", L"*.png"}, {L"TIFF", L"*.tif;*.tiff"}};
+    static const COMDLG_FILTERSPEC outputs[] = {{L"JPEG", L"*.jpg;*.jpeg"}, {L"PNG", L"*.png"}, {L"TIFF", L"*.tif;*.tiff"}, {L"HEIC", L"*.heic"}};
     static const COMDLG_FILTERSPEC photos[] = {{L"照片 / Photos", L"*.jpg;*.jpeg;*.png;*.tif;*.tiff;*.heic;*.heif;*.webp;*.dng;*.cr2;*.cr3;*.nef;*.arw;*.raf;*.rw2;*.orf;*.pef;*.srw;*.mrw"}, {L"*.*", L"*.*"}};
+    static const COMDLG_FILTERSPEC others[] = {{L"Lightroom Classic / Capture One", L"*.lrcat;*.cocatalogdb;*.cosessiondb"}};
     static const COMDLG_FILTERSPEC catalogs[] = {{L"Koma (*.sqlite)", L"*.sqlite"}};
-    if (save) { static const wchar_t* ext[] = {L"jpg", L"png", L"tif"}; d->SetFileTypes(3, outputs); d->SetFileTypeIndex(last.format + 1); d->SetDefaultExtension(ext[last.format]);
-        if (nameFieldStringValue) d->SetFileName(wide(nameFieldStringValue->stringByDeletingPathExtension()->str + "." + utf8(ext[last.format])).c_str()); }
+    if (save) { auto* ext = outputExtension; const DWORD format = accessoryView ? last.format : 0; d->SetFileTypes(accessoryView ? 4 : 3, outputs); d->SetFileTypeIndex(format + 1); d->SetDefaultExtension(ext[format]);
+        if (nameFieldStringValue) d->SetFileName(wide(nameFieldStringValue->stringByDeletingPathExtension()->str + "." + utf8(ext[format])).c_str()); }
     else if (allowedContentTypes->containsObject(S("sqlite"))) d->SetFileTypes(1, catalogs);
+    else if (allowedContentTypes->containsObject(S("lrcat"))) d->SetFileTypes(1, others);
     else if (!folder) d->SetFileTypes(2, photos);
     ComPtr<IFileDialogCustomize> c; d.As(&c);
     if (accessoryView) add_output_controls(c.Get());
